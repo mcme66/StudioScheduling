@@ -78,69 +78,106 @@ function parseChargeDollars(raw) {
   return { priceCents };
 }
 
-function CustomChargeModal({ item, busy, onClose, onConfirm }) {
+function CompleteLessonModal({ item, busy, onClose, onConfirm }) {
+  const [mode, setMode] = useState('choose');
   const [amount, setAmount] = useState('');
   const [error, setError] = useState('');
   const parsed = parseChargeDollars(amount);
+  const subtitle = `${lessonName(item)} · ${fmtDate(item.lessonDate)} · usual ${fmtPrice(item.priceCents)}`;
+  const splitNote = item.paymentPartnerName ? (
+    <p className="muted" style={{ fontSize: '12px', marginTop: '0.35rem' }}>
+      Split 50/50 with {item.paymentPartnerName}.
+    </p>
+  ) : null;
 
-  return (
-    <Modal
-      title="What do you want to charge for this lesson?"
-      subtitle={`${lessonName(item)} · ${fmtDate(item.lessonDate)} · usual ${fmtPrice(item.priceCents)}`}
-      onClose={onClose}
-    >
-      <div className="field" style={{ marginBottom: '0.75rem' }}>
-        <label htmlFor="custom-charge-amount">Amount ($)</label>
-        <input
-          id="custom-charge-amount"
-          type="number"
-          min="0.01"
-          step="0.01"
-          inputMode="decimal"
-          autoFocus
-          value={amount}
-          disabled={busy}
-          onChange={(e) => {
-            setAmount(e.target.value);
-            setError('');
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
+  if (mode === 'custom') {
+    return (
+      <Modal title="Custom charge" subtitle={subtitle} onClose={onClose}>
+        <div className="field" style={{ marginBottom: '0.75rem' }}>
+          <label htmlFor="custom-charge-amount">Amount ($)</label>
+          <input
+            id="custom-charge-amount"
+            type="number"
+            min="0.01"
+            step="0.01"
+            inputMode="decimal"
+            autoFocus
+            value={amount}
+            disabled={busy}
+            onChange={(e) => {
+              setAmount(e.target.value);
+              setError('');
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                if (parsed.error) {
+                  setError(parsed.error);
+                  return;
+                }
+                onConfirm(parsed.priceCents);
+              }
+            }}
+          />
+          {splitNote}
+          {error && <p className="error-text" style={{ marginTop: '0.35rem' }}>{error}</p>}
+        </div>
+        <div className="modal-actions-half">
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={busy}
+            onClick={() => {
               if (parsed.error) {
                 setError(parsed.error);
                 return;
               }
               onConfirm(parsed.priceCents);
-            }
-          }}
-        />
-        {item.paymentPartnerName && (
-          <p className="muted" style={{ fontSize: '12px', marginTop: '0.35rem' }}>
-            Split 50/50 with {item.paymentPartnerName}.
-          </p>
-        )}
-        {error && <p className="error-text" style={{ marginTop: '0.35rem' }}>{error}</p>}
-      </div>
-      <div className="modal-actions-half">
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={busy}
-          onClick={() => {
-            if (parsed.error) {
-              setError(parsed.error);
-              return;
-            }
-            onConfirm(parsed.priceCents);
-          }}
-        >
-          Confirm Amount
-        </button>
-        <button type="button" className="btn btn-ghost" disabled={busy} onClick={onClose}>
-          Cancel
-        </button>
-      </div>
+            }}
+          >
+            Charge {parsed.priceCents != null && !parsed.error ? fmtPrice(parsed.priceCents) : 'amount'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={busy}
+            onClick={() => {
+              setMode('choose');
+              setAmount('');
+              setError('');
+            }}
+          >
+            Back
+          </button>
+        </div>
+      </Modal>
+    );
+  }
+
+  return (
+    <Modal title="How should this lesson be charged?" subtitle={subtitle} onClose={onClose}>
+      <ModalOption
+        label={`Full charge · ${fmtPrice(item.priceCents)}`}
+        description="Charge the usual lesson price."
+        disabled={busy}
+        onClick={() => onConfirm()}
+      />
+      <ModalOption
+        label="Custom amount"
+        description="Charge a different price for this lesson."
+        disabled={busy}
+        onClick={() => setMode('custom')}
+      />
+      {splitNote}
+      <button
+        type="button"
+        className="btn btn-ghost"
+        style={{ marginTop: '0.75rem', width: '100%' }}
+        disabled={busy}
+        onClick={onClose}
+      >
+        Cancel
+      </button>
     </Modal>
   );
 }
@@ -151,7 +188,7 @@ export default function CoachPayments({ ownerTeacher = null }) {
   const scope = ownerTeacher ? ownerTeacher.id : 'self';
   const [filter, setFilter] = useState('open');
   const [payTarget, setPayTarget] = useState(null);
-  const [customTarget, setCustomTarget] = useState(null);
+  const [completeTarget, setCompleteTarget] = useState(null);
   const paymentsQuery = useCoachPayments(ownerTeacher);
   const withTeacher = (path) => (ownerTeacher ? `${path}?teacherId=${ownerTeacher.id}` : path);
 
@@ -186,13 +223,19 @@ export default function CoachPayments({ ownerTeacher = null }) {
       : { recurringAssignmentId: item.recurringAssignmentId, date: item.lessonDate };
 
   const complete = useAction(
-    ({ item, priceCents }) =>
+    ({ item, priceCents, noShow }) =>
       api(withTeacher('/payments/coach/complete'), {
         method: 'POST',
-        body: priceCents != null ? { ...lessonRef(item), priceCents } : lessonRef(item),
+        body: {
+          ...lessonRef(item),
+          ...(priceCents != null ? { priceCents } : {}),
+          ...(noShow ? { noShow: true } : {}),
+        },
       }),
-    ({ item, priceCents }) =>
-      `Lesson complete. ${lessonName(item)} was charged ${fmtPrice(priceCents ?? item.priceCents)}.`,
+    ({ item, priceCents, noShow }) =>
+      noShow
+        ? `No show. ${lessonName(item)} was charged ${fmtPrice(priceCents ?? item.priceCents)}.`
+        : `Lesson complete. ${lessonName(item)} was charged ${fmtPrice(priceCents ?? item.priceCents)}.`,
   );
   const skip = useAction(
     (item) => api(withTeacher('/payments/coach/skip'), { method: 'POST', body: lessonRef(item) }),
@@ -271,7 +314,7 @@ export default function CoachPayments({ ownerTeacher = null }) {
           <div className="section-title">To complete</div>
           <p className="muted" style={{ fontSize: '13px', marginTop: '-4px' }}>
             Past lessons since {fmtDate(data.trackingSince, { month: 'short', day: 'numeric', year: 'numeric' })}.
-            Mark each one complete to charge the student.
+            Mark each one to charge the student, or skip with No charge.
           </p>
           {data.toComplete.length === 0 ? (
             <p className="muted" style={{ fontSize: '14px' }}>You’re all caught up.</p>
@@ -293,7 +336,7 @@ export default function CoachPayments({ ownerTeacher = null }) {
                     type="button"
                     className="btn btn-green btn-sm"
                     disabled={busy}
-                    onClick={() => complete.mutate({ item })}
+                    onClick={() => setCompleteTarget(item)}
                   >
                     Lesson complete
                   </button>
@@ -301,9 +344,9 @@ export default function CoachPayments({ ownerTeacher = null }) {
                     type="button"
                     className="btn btn-primary btn-sm"
                     disabled={busy}
-                    onClick={() => setCustomTarget(item)}
+                    onClick={() => complete.mutate({ item, noShow: true })}
                   >
-                    Custom charge
+                    No Show
                   </button>
                   <button
                     type="button"
@@ -348,7 +391,11 @@ export default function CoachPayments({ ownerTeacher = null }) {
               <div className="list-row pay-row" key={c.id}>
                 <WhenCell item={c} />
                 <div className="grow">
-                  {lessonName(c)}
+                  <span className="pay-lesson-label">
+                    {lessonName(c)}
+                    {c.noShow && <span className="pill pill-warn">No show</span>}
+                    {c.status === 'skipped' && <span className="pill pill-muted">No charge</span>}
+                  </span>
                   <div className="contact">
                     {[`${fmtPrice(c.priceCents)} lesson`, lessonDetail(c)].filter(Boolean).join(' · ')}
                   </div>
@@ -365,11 +412,13 @@ export default function CoachPayments({ ownerTeacher = null }) {
                   )}
                 </div>
                 <div>
-                  {c.status === 'skipped' && <span className="pill pill-muted">No charge</span>}
                   {c.charges.map((ch) => (
                     <div className="pay-charge-line" key={ch.id}>
                       {c.charges.length > 1 && <span className="muted">{ch.studentName}</span>}
                       <span className="pay-amount">{fmtPrice(ch.amountCents)}</span>
+                      {c.noShow && ch.status !== 'paid' && (
+                        <span className="pill pill-warn">No show</span>
+                      )}
                       <ChargeStatus charge={ch} />
                       {ch.status === 'paid' && !ch.settled && (
                         <span className="pill pill-muted">
@@ -452,15 +501,15 @@ export default function CoachPayments({ ownerTeacher = null }) {
         </Modal>
       )}
 
-      {customTarget && (
-        <CustomChargeModal
-          item={customTarget}
+      {completeTarget && (
+        <CompleteLessonModal
+          item={completeTarget}
           busy={busy}
-          onClose={() => setCustomTarget(null)}
+          onClose={() => setCompleteTarget(null)}
           onConfirm={(priceCents) => {
             complete.mutate(
-              { item: customTarget, priceCents },
-              { onSuccess: () => setCustomTarget(null) },
+              { item: completeTarget, priceCents },
+              { onSuccess: () => setCompleteTarget(null) },
             );
           }}
         />

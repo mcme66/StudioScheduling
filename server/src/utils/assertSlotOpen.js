@@ -21,9 +21,9 @@ export async function loadSlotForUpdate(client, slotId) {
  * `ignoreInviteId` lets a student accept their own pending invite.
  */
 export async function assertSlotOpenOnDate(client, slot, lessonDate, opts = {}) {
-  const { bookerStudentId = null, ignoreInviteId = null } = opts;
+  const { bookerStudentId = null, ignoreInviteId = null, allowPast = false } = opts;
 
-  if (isLessonPast(lessonDate, slot.start_time)) {
+  if (!allowPast && isLessonPast(lessonDate, slot.start_time)) {
     throw new HttpError(400, 'That lesson time has already passed.');
   }
 

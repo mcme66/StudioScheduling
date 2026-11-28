@@ -724,6 +724,10 @@ a:hover {
 .modal-option:hover:not(:disabled) {
   border-color: var(--accent);
 }
+.modal-option.selected {
+  border-color: var(--accent);
+  background: var(--accent-light);
+}
 .modal-option:disabled {
   opacity: 0.6;
   cursor: not-allowed;
@@ -1125,6 +1129,12 @@ a:hover {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.pay-lesson-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
 }
 .pay-charge-line {
   display: flex;

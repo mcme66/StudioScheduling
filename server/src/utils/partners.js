@@ -169,8 +169,10 @@ export async function syncChildPartnerCodes(studentId, childrenNames, run = quer
 
 /**
  * Validate optional paymentPartnerId against the booker's partners.
- * When `childName` is set (parent booking), scoped partners for other children
- * are not eligible.
+ * - No child on the booking: any link to that student is enough (including
+ *   links created via a child's partner code).
+ * - Parent booking for a child: only unscoped partners, or partners linked to
+ *   that child, are eligible.
  */
 export async function resolvePaymentPartnerId(
   studentId,
@@ -189,9 +191,10 @@ export async function resolvePaymentPartnerId(
   const links = await partnerLinksFor(studentId, run);
   const child = childName || null;
   const ok = links.some((l) => {
-    if (l.partnerId !== id) return false;
+    if (Number(l.partnerId) !== id) return false;
+    if (child == null) return true;
     if (!l.scopedChildName) return true;
-    return child != null && l.scopedChildName.toLowerCase() === child.toLowerCase();
+    return l.scopedChildName.toLowerCase() === child.toLowerCase();
   });
   if (!ok) {
     throw new HttpError(400, 'That student is not one of your partners.');

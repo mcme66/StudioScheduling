@@ -93,6 +93,26 @@ const lookupQuerySchema = z.object({
   email: z.string().trim().email('Enter a valid email address.').max(254),
 });
 
+const searchQuerySchema = z.object({
+  q: z.string().trim().min(1, 'Enter a name or email.').max(120),
+});
+
+function mapLookupStudent(row) {
+  const isParent = row.is_parent === true;
+  return {
+    id: row.id,
+    name: row.full_name,
+    email: row.email,
+    isParent,
+    childrenNames: isParent ? normalizeChildrenNames(row.children_names) : [],
+  };
+}
+
+async function teacherEmail(teacherId) {
+  const { rows } = await query('SELECT email FROM teachers WHERE id = $1', [teacherId]);
+  return rows[0]?.email?.toLowerCase() || null;
+}
+
 // Teacher: see whether an email belongs to a student, and list children if it's a parent.
 invitesRouter.get(
   '/lookup',
@@ -112,23 +132,45 @@ invitesRouter.get(
       throw new HttpError(404, 'No student with that email was found.');
     }
 
-    const { rows: teacherRows } = await query('SELECT email FROM teachers WHERE id = $1', [
-      req.scheduleTeacherId,
-    ]);
-    if (teacherRows[0] && teacherRows[0].email.toLowerCase() === student.email.toLowerCase()) {
+    const selfEmail = await teacherEmail(req.scheduleTeacherId);
+    if (selfEmail && selfEmail === student.email.toLowerCase()) {
       throw new HttpError(400, 'You cannot schedule a lesson for yourself.');
     }
 
-    const isParent = student.is_parent === true;
-    res.json({
-      student: {
-        id: student.id,
-        name: student.full_name,
-        email: student.email,
-        isParent,
-        childrenNames: isParent ? normalizeChildrenNames(student.children_names) : [],
-      },
-    });
+    res.json({ student: mapLookupStudent(student) });
+  }),
+);
+
+// Teacher: fuzzy find students by name or email (for recording past lessons, etc.).
+invitesRouter.get(
+  '/search',
+  requireScheduleTeacher,
+  asyncHandler(async (req, res) => {
+    await assertCoachMayEdit(req);
+    const { q } = searchQuerySchema.parse({ q: req.query.q });
+    const needle = q.toLowerCase();
+    const like = `%${needle.replace(/[%_\\]/g, '\\$&')}%`;
+    const selfEmail = await teacherEmail(req.scheduleTeacherId);
+
+    const { rows } = await query(
+      `SELECT id, email, full_name, is_parent, children_names
+         FROM students
+        WHERE (lower(email) LIKE $1 ESCAPE '\\' OR lower(full_name) LIKE $1 ESCAPE '\\')
+          AND ($2::text IS NULL OR lower(email) <> $2)
+        ORDER BY
+          CASE
+            WHEN lower(email) = $3 THEN 0
+            WHEN lower(full_name) = $3 THEN 1
+            WHEN lower(email) LIKE $3 || '%' THEN 2
+            WHEN lower(full_name) LIKE $3 || '%' THEN 3
+            ELSE 4
+          END,
+          full_name
+        LIMIT 10`,
+      [like, selfEmail, needle],
+    );
+
+    res.json({ students: rows.map(mapLookupStudent) });
   }),
 );
 

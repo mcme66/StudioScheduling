@@ -17,7 +17,10 @@ function ChargeRow({ charge, onPay, onUndo, busy }) {
         <div>{fmtTimeRange(charge.startTime, charge.durationMin)}</div>
       </div>
       <div className="grow">
-        Lesson
+        <span className="pay-lesson-label">
+          Lesson
+          {charge.noShow && <span className="pill pill-warn">No show</span>}
+        </span>
         <div className="contact">{detail.join(' · ')}</div>
       </div>
       <div className="pay-actions">

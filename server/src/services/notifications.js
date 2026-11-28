@@ -514,19 +514,23 @@ function money(cents) {
 }
 
 /** charges: [{ studentId, amountCents }] for one completed lesson. */
-export function notifyStudentsCharged({ charges, teacherId, childName, lessonDate, startTime }) {
+export function notifyStudentsCharged({ charges, teacherId, childName, lessonDate, startTime, noShow }) {
   return safely(async () => {
     const list = (charges || []).filter((c) => c?.studentId);
     if (!list.length) return;
     const coach = (await teacherName(teacherId)) || 'Your coach';
     const forLine = childName ? ` for ${childName}` : '';
+    const when = lessonWhen({ lessonDate, startTime });
+    const body = noShow
+      ? `${coach} marked your lesson${forLine} on ${when} as a no-show.`
+      : `${coach} marked your lesson${forLine} on ${when} complete.`;
     await notifyMany(
       list.map((c) => ({
         role: 'student',
         id: c.studentId,
         kind: 'charge_added',
         title: `New charge: ${money(c.amountCents)}`,
-        body: `${coach} marked your lesson${forLine} on ${lessonWhen({ lessonDate, startTime })} complete.`,
+        body,
         link: PAYMENTS_LINK_STUDENT,
       })),
     );

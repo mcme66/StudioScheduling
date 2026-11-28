@@ -1,7 +1,51 @@
 // Date helpers operate on `YYYY-MM-DD` strings using UTC noon to avoid
 // timezone / DST edge cases. weekday: 0 = Sunday ... 6 = Saturday.
 
+import { env } from '../env.js';
+
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Studio wall-clock timezone for booking / “has this lesson started?” checks. */
+export function bookingTimezone() {
+  return env.teacherDailyScheduleTimezone || 'America/Denver';
+}
+
+/** Offset (ms) to add to a UTC instant to get the wall-clock numbers in `timeZone` as UTC. */
+function wallOffsetMs(utcMs, timeZone) {
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  const parts = fmt.formatToParts(new Date(utcMs));
+  const g = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') g[p.type] = p.value;
+  }
+  const asUtc = Date.UTC(+g.year, +g.month - 1, +g.day, +g.hour, +g.minute, +g.second);
+  return asUtc - utcMs;
+}
+
+/**
+ * UTC timestamp for wall-clock `YYYY-MM-DD` + `HH:MM` in `timeZone`
+ * (defaults to the studio booking timezone).
+ */
+export function wallTimeToUtcMs(dateStr, timeHHMM, timeZone = bookingTimezone()) {
+  const t = String(timeHHMM ?? '').slice(0, 5);
+  const [Y, M, D] = String(dateStr).split('-').map(Number);
+  const [h, m] = t.split(':').map(Number);
+  let utcMs = Date.UTC(Y, M - 1, D, h, m, 0);
+  // Correct twice so DST boundaries settle.
+  for (let i = 0; i < 2; i++) {
+    utcMs = Date.UTC(Y, M - 1, D, h, m, 0) - wallOffsetMs(utcMs, timeZone);
+  }
+  return utcMs;
+}
 
 export function parseDate(dateStr) {
   const d = new Date(`${dateStr}T12:00:00Z`);
@@ -13,13 +57,6 @@ export function parseDate(dateStr) {
 
 export function toISODate(date) {
   return date.toISOString().slice(0, 10);
-}
-
-function toLocalISODate(date) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
 }
 
 export function weekdayOf(dateStr) {
@@ -88,23 +125,31 @@ export function nextWeekdayOnOrAfter(fromISO, weekday) {
   return toISODate(new Date(start.getTime() + delta * DAY_MS));
 }
 
-export function todayISO() {
-  return toLocalISODate(new Date());
+export function todayISO(timeZone = bookingTimezone()) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
 }
 
 export function isValidDateStr(value) {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
 }
 
-/** True when lesson date/time is now or in the past (local server time). */
-export function isLessonPast(lessonDate, startTime) {
+/**
+ * True when the lesson start is now or in the past (studio timezone).
+ * Students may book until the start instant; at start it becomes past.
+ */
+export function isLessonPast(lessonDate, startTime, nowMs = Date.now()) {
   const t = typeof startTime === 'string' ? startTime.slice(0, 5) : startTime;
-  return new Date(`${lessonDate}T${t}:00`).getTime() <= Date.now();
+  return wallTimeToUtcMs(lessonDate, t) <= nowMs;
 }
 
-/** True when the lesson's end time (start + duration) is now or in the past (local server time). */
-export function isLessonFinished(lessonDate, startTime, durationMin) {
+/** True when the lesson's end time (start + duration) is now or in the past (studio timezone). */
+export function isLessonFinished(lessonDate, startTime, durationMin, nowMs = Date.now()) {
   const t = typeof startTime === 'string' ? startTime.slice(0, 5) : startTime;
-  const start = new Date(`${lessonDate}T${t}:00`).getTime();
-  return start + (Number(durationMin) || 0) * 60_000 <= Date.now();
+  const start = wallTimeToUtcMs(lessonDate, t);
+  return start + (Number(durationMin) || 0) * 60_000 <= nowMs;
 }

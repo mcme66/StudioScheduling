@@ -23,18 +23,22 @@ import {
   MAX_WEEKS_AHEAD,
 } from '../lib/format.js';
 
+function uniquePartners(partners) {
+  const seen = new Set();
+  return (partners || []).filter((p) => {
+    if (seen.has(p.id)) return false;
+    seen.add(p.id);
+    return true;
+  });
+}
+
 function partnersForLesson(partners, childName) {
   const eligible = (partners || []).filter(
     (p) =>
       !p.scopedChildName ||
       (childName && p.scopedChildName.toLowerCase() === childName.toLowerCase()),
   );
-  const seen = new Set();
-  return eligible.filter((p) => {
-    if (seen.has(p.id)) return false;
-    seen.add(p.id);
-    return true;
-  });
+  return uniquePartners(eligible);
 }
 
 // Display order: Mon..Sun.
@@ -178,9 +182,8 @@ export default function InstructorSchedule() {
         return;
       }
     }
-    if (partnersForLesson(partners, isParent ? selectedChild : null).length &&
-      selectedPaymentPartnerId === undefined
-    ) {
+    // Any partner on the profile → ask partner vs solo. No partners → book solo.
+    if (partners.length && selectedPaymentPartnerId === undefined) {
       setPartnerPickerOpen(true);
       return;
     }
@@ -190,18 +193,27 @@ export default function InstructorSchedule() {
   const confirmChildBooking = (childName) => {
     setSelectedChild(childName);
     setChildPickerOpen(false);
-    if (partnersForLesson(partners, childName).length) {
+    setSelectedPaymentPartnerId(undefined);
+    if (partners.length) {
       setPartnerPickerOpen(true);
       return;
     }
     submitBooking(childName, null);
   };
 
-  const confirmPartnerBooking = (partnerId) => {
+  const confirmPartnerBooking = (partnerId, childName = selectedChild) => {
     setSelectedPaymentPartnerId(partnerId);
     setPartnerPickerOpen(false);
-    submitBooking(isParent ? selectedChild : null, partnerId);
+    // Pass the child name explicitly so a just-chosen child is not lost to stale state.
+    submitBooking(isParent ? childName : null, partnerId);
   };
+
+  // Parents booking for a child: only that child's partners. Otherwise: every linked partner.
+  const pickerPartners =
+    isParent && selectedChild
+      ? partnersForLesson(partners, selectedChild)
+      : uniquePartners(partners);
+  const partnerChoicePending = partners.length > 0 && selectedPaymentPartnerId === undefined;
 
   const grouped = useMemo(() => {
     const byDay = new Map();
@@ -494,7 +506,7 @@ export default function InstructorSchedule() {
                   ? wantsRecurring
                     ? 'Choose child & request'
                     : 'Choose child & book'
-                  : partners.length && selectedPaymentPartnerId === undefined
+                  : partnerChoicePending
                     ? wantsRecurring
                       ? 'Choose partner & request'
                       : 'Choose partner & book'
@@ -539,25 +551,25 @@ export default function InstructorSchedule() {
           title="Split payment with a partner?"
           subtitle={
             selectedChild
-              ? `Only partners linked to ${selectedChild} can see this lesson. This chooses who can mark their half as paid.`
-              : 'Your partners can still see this lesson. This only chooses who can mark their half as paid.'
+              ? `Pick a partner linked to ${selectedChild}, or book as a solo lesson.`
+              : 'Pick a partner to split payment, or book as a solo lesson.'
           }
           onClose={() => !bookMutation.isPending && setPartnerPickerOpen(false)}
         >
-          {partnersForLesson(partners, isParent ? selectedChild : null).map((p) => (
+          {pickerPartners.map((p) => (
             <ModalOption
               key={p.linkId || p.id}
               label={p.fullName}
-              description="This partner can mark their half as paid"
+              description="Split payment with this partner"
               disabled={bookMutation.isPending}
-              onClick={() => confirmPartnerBooking(p.id)}
+              onClick={() => confirmPartnerBooking(p.id, selectedChild)}
             />
           ))}
           <ModalOption
-            label="Just me"
-            description="Only you mark this lesson as paid"
+            label="Book as solo"
+            description="No payment split — you pay the full lesson"
             disabled={bookMutation.isPending}
-            onClick={() => confirmPartnerBooking(null)}
+            onClick={() => confirmPartnerBooking(null, selectedChild)}
           />
           <ModalOption
             label="Cancel"

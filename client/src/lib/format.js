@@ -66,15 +66,48 @@ function iso(date) {
   return date.toISOString().slice(0, 10);
 }
 
-function localISO(date) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+/** Must match server `TEACHER_DAILY_SCHEDULE_TIMEZONE` (default America/Denver). */
+export const BOOKING_TIMEZONE = import.meta.env?.VITE_BOOKING_TIMEZONE || 'America/Denver';
+
+function wallOffsetMs(utcMs, timeZone) {
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  const parts = fmt.formatToParts(new Date(utcMs));
+  const g = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') g[p.type] = p.value;
+  }
+  const asUtc = Date.UTC(+g.year, +g.month - 1, +g.day, +g.hour, +g.minute, +g.second);
+  return asUtc - utcMs;
 }
 
-export function todayISO() {
-  return localISO(new Date());
+/** UTC ms for wall-clock date + HH:MM in the studio booking timezone. */
+export function wallTimeToUtcMs(dateStr, timeHHMM, timeZone = BOOKING_TIMEZONE) {
+  const t = String(timeHHMM ?? '').slice(0, 5);
+  const [Y, M, D] = String(dateStr).split('-').map(Number);
+  const [h, m] = t.split(':').map(Number);
+  let utcMs = Date.UTC(Y, M - 1, D, h, m, 0);
+  for (let i = 0; i < 2; i++) {
+    utcMs = Date.UTC(Y, M - 1, D, h, m, 0) - wallOffsetMs(utcMs, timeZone);
+  }
+  return utcMs;
+}
+
+export function todayISO(timeZone = BOOKING_TIMEZONE) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
 }
 
 export function getMonday(dateStr) {
@@ -154,13 +187,10 @@ export function upcomingWeekdayDates(weekday, count, fromISO = todayISO()) {
   return dates;
 }
 
-/** True when a lesson's start date/time is now or in the past (local time). */
-export function isSlotPast(lessonDate, startTime) {
+/** True when a lesson's start is now or in the past (studio booking timezone). */
+export function isSlotPast(lessonDate, startTime, nowMs = Date.now()) {
   if (!lessonDate || !startTime) return false;
-  const [h, m] = startTime.split(':').map(Number);
-  const slotStart = new Date(`${lessonDate}T00:00:00`);
-  slotStart.setHours(h, m, 0, 0);
-  return slotStart.getTime() <= Date.now();
+  return wallTimeToUtcMs(lessonDate, startTime) <= nowMs;
 }
 
 export function isSlotBookable(slot) {

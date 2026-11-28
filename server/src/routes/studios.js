@@ -131,10 +131,6 @@ studiosRouter.get(
     if (from >= to) {
       throw new HttpError(400, 'The end of the range has to be after the start.');
     }
-    if (isLessonPast(date, to)) {
-      throw new HttpError(400, 'That time has already passed.');
-    }
-
     const maxDate = dateForWeekday(addWeeks(getMonday(today), MAX_WEEKS_AHEAD), 0);
     if (date > maxDate) {
       throw new HttpError(400, 'You can only search up to 5 weeks ahead.');
@@ -146,6 +142,18 @@ studiosRouter.get(
     );
     const studio = studioRows[0];
     if (!studio) throw new HttpError(404, 'Studio not found.');
+
+    // If the whole search window is already past, return no results (students
+    // can still book individual lessons up until each lesson's start time).
+    if (isLessonPast(date, to)) {
+      return res.json({
+        date,
+        from,
+        to,
+        showManagedLabel: studio.show_managed_label === true,
+        results: [],
+      });
+    }
 
     const weekday = weekdayOf(date);
 

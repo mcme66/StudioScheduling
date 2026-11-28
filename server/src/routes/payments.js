@@ -233,6 +233,7 @@ paymentsRouter.get(
       return {
         id: r.id,
         status: r.status,
+        noShow: Boolean(r.no_show),
         lessonDate: fmtDate(r.lesson_date),
         startTime: fmtTime(r.start_time),
         durationMin: r.duration_min,
@@ -289,13 +290,13 @@ function splitCents(total) {
   return [total - partner, partner];
 }
 
-async function insertCompletion(client, ctx, lesson, { status, floorFeeCents, role }) {
+async function insertCompletion(client, ctx, lesson, { status, floorFeeCents, role, noShow = false }) {
   const { rows } = await client.query(
     `INSERT INTO lesson_completions (
        studio_id, teacher_id, slot_id, booking_id, recurring_assignment_id, student_id,
        payment_partner_id, child_name, lesson_date, start_time, duration_min, price_cents,
-       floor_fee_cents, status, completed_by_role
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+       floor_fee_cents, status, completed_by_role, no_show
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
      RETURNING id`,
     [
       ctx.studioId,
@@ -313,6 +314,7 @@ async function insertCompletion(client, ctx, lesson, { status, floorFeeCents, ro
       floorFeeCents,
       status,
       role,
+      Boolean(noShow),
     ],
   );
   return rows[0].id;
@@ -321,6 +323,7 @@ async function insertCompletion(client, ctx, lesson, { status, floorFeeCents, ro
 const completeBodySchema = lessonRefSchema.and(
   z.object({
     priceCents: z.number().int().optional(),
+    noShow: z.boolean().optional(),
   }),
 );
 
@@ -362,11 +365,13 @@ paymentsRouter.post(
         })()
       : [{ studentId: chargedLesson.studentId, amountCents: priceCents, floorFeeCents }];
 
+    const noShow = Boolean(body.noShow);
     const completionId = await withTransaction(async (client) => {
       const id = await insertCompletion(client, ctx, chargedLesson, {
         status: 'charged',
         floorFeeCents,
         role: req.user.role,
+        noShow,
       });
       for (const p of payers) {
         await client.query(
@@ -384,8 +389,9 @@ paymentsRouter.post(
       childName: chargedLesson.childName,
       lessonDate: chargedLesson.lessonDate,
       startTime: chargedLesson.startTime,
+      noShow,
     });
-    res.status(201).json({ completion: { id: completionId } });
+    res.status(201).json({ completion: { id: completionId, noShow } });
   }),
 );
 
@@ -544,7 +550,7 @@ paymentsRouter.get(
     const studentId = await resolveBookerStudentId(req.user);
     const { rows } = await query(
       `SELECT sc.id, sc.student_id, sc.amount_cents, sc.status, sc.method, sc.reported_at, sc.paid_at,
-              lc.lesson_date, lc.start_time, lc.duration_min, lc.price_cents, lc.child_name,
+              lc.lesson_date, lc.start_time, lc.duration_min, lc.price_cents, lc.child_name, lc.no_show,
               lc.student_id AS booker_id, lc.payment_partner_id,
               bk.full_name AS booker_name, pp.full_name AS partner_name,
               t.id AS teacher_id, t.full_name AS teacher_name
@@ -567,6 +573,7 @@ paymentsRouter.get(
         method: r.method || null,
         amountCents: r.amount_cents,
         priceCents: r.price_cents,
+        noShow: Boolean(r.no_show),
         reportedAt: r.reported_at,
         paidAt: r.paid_at,
         lessonDate: fmtDate(r.lesson_date),

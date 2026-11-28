@@ -3,11 +3,15 @@ import { z } from 'zod';
 import { query, withTransaction } from '../db.js';
 import { asyncHandler, HttpError } from '../middleware/error.js';
 import { requireAuth } from '../middleware/auth.js';
-import { isScheduleTeacher } from '../middleware/scheduleTeacher.js';
+import { isScheduleTeacher, requireScheduleTeacher } from '../middleware/scheduleTeacher.js';
 import { assertCoachMayEdit, maybeRequestCancellation } from '../services/coachManagement.js';
 import {
   isValidDateStr,
   todayISO,
+  isLessonPast,
+  weekdayOf,
+  addDays,
+  isDateInSeries,
   recurringCoversDate,
   nextWeekdayOnOrAfter,
   getMonday,
@@ -33,14 +37,30 @@ import {
 
 export const bookingsRouter = Router();
 
+/** How far back a coach may record a past taught lesson. */
+const RECORD_LOOKBACK_DAYS = 120;
+
 const fmtTime = (t) => (typeof t === 'string' ? t.slice(0, 5) : t);
 const fmtDate = (d) => (d instanceof Date ? d.toISOString().slice(0, 10) : d);
+
+const timeQuarterHour = z
+  .string()
+  .regex(/^([01]\d|2[0-3]):(00|15|30|45)$/, 'Times must be in 15-minute steps.');
 
 const createSchema = z.object({
   slotId: z.number().int().positive(),
   lessonDate: z.string().refine(isValidDateStr, 'lessonDate must be YYYY-MM-DD.'),
   childName: z.string().max(120).optional().nullable(),
   paymentPartnerId: z.number().int().positive().optional().nullable(),
+});
+
+const recordSchema = z.object({
+  lessonDate: z.string().refine(isValidDateStr, 'lessonDate must be YYYY-MM-DD.'),
+  startTime: timeQuarterHour,
+  studentId: z.number().int().positive(),
+  childName: z.string().max(120).optional().nullable(),
+  durationMin: z.number().int().min(15).max(180).optional(),
+  priceCents: z.number().int().min(0).max(1_000_000).optional(),
 });
 
 /** Resolve which child name (if any) a parent account is booking for. */
@@ -76,6 +96,124 @@ async function resolveChildName(client, studentId, requestedChildName) {
   }
   return match;
 }
+
+/**
+ * Coach (or owner for a managed coach): record a lesson that was already taught.
+ * Creates a real booking on a one-off/weekly slot so it shows under Payments → To complete.
+ */
+bookingsRouter.post(
+  '/record',
+  requireAuth,
+  requireScheduleTeacher,
+  asyncHandler(async (req, res) => {
+    await assertCoachMayEdit(req);
+    const teacherId = req.scheduleTeacherId;
+    const body = recordSchema.parse(req.body);
+
+    if (!isLessonPast(body.lessonDate, body.startTime)) {
+      throw new HttpError(400, 'That lesson has not started yet. Use Schedule for student instead.');
+    }
+    const earliest = addDays(todayISO(), -RECORD_LOOKBACK_DAYS);
+    if (body.lessonDate < earliest) {
+      throw new HttpError(400, `You can only record lessons from the last ${RECORD_LOOKBACK_DAYS} days.`);
+    }
+
+    const { rows: teacherRows } = await query(
+      'SELECT email, default_price_cents, default_duration_min FROM teachers WHERE id = $1',
+      [teacherId],
+    );
+    const teacher = teacherRows[0];
+    if (!teacher) throw new HttpError(404, 'Coach not found.');
+
+    const { rows: studentRows } = await query(
+      'SELECT id, email, full_name, is_parent, children_names FROM students WHERE id = $1',
+      [body.studentId],
+    );
+    const student = studentRows[0];
+    if (!student) throw new HttpError(404, 'Student not found.');
+    if (teacher.email && student.email.toLowerCase() === teacher.email.toLowerCase()) {
+      throw new HttpError(400, 'You cannot record a lesson for yourself.');
+    }
+
+    const durationMin = body.durationMin ?? teacher.default_duration_min ?? 45;
+    const priceCents = body.priceCents ?? teacher.default_price_cents ?? 0;
+    const weekday = weekdayOf(body.lessonDate);
+
+    const result = await withTransaction(async (client) => {
+      const childName = await resolveChildName(client, student.id, body.childName);
+
+      // Prefer an existing covering weekly/one-off slot; otherwise create a one-off.
+      const { rows: oneOffRows } = await client.query(
+        `SELECT * FROM slots
+          WHERE teacher_id = $1 AND one_off_date = $2 AND start_time = $3::time
+          FOR UPDATE`,
+        [teacherId, body.lessonDate, body.startTime],
+      );
+      let slot = oneOffRows[0] || null;
+      if (!slot) {
+        const { rows: weeklies } = await client.query(
+          `SELECT * FROM slots
+            WHERE teacher_id = $1 AND weekday = $2 AND start_time = $3::time AND one_off_date IS NULL
+            FOR UPDATE`,
+          [teacherId, weekday, body.startTime],
+        );
+        slot =
+          weeklies.find((s) =>
+            isDateInSeries(
+              body.lessonDate,
+              s.series_start_date ? fmtDate(s.series_start_date) : null,
+              s.series_end_date ? fmtDate(s.series_end_date) : null,
+            ),
+          ) || null;
+      }
+      if (!slot) {
+        const inserted = await client.query(
+          `INSERT INTO slots (
+             teacher_id, weekday, start_time, duration_min, price_cents, one_off_date
+           ) VALUES ($1, $2, $3::time, $4, $5, $6)
+           RETURNING *`,
+          [teacherId, weekday, body.startTime, durationMin, priceCents, body.lessonDate],
+        );
+        slot = inserted.rows[0];
+      }
+
+      await assertSlotOpenOnDate(client, slot, body.lessonDate, {
+        bookerStudentId: student.id,
+        allowPast: true,
+      });
+
+      const { rows } = await client.query(
+        `INSERT INTO bookings (slot_id, student_id, lesson_date, child_name, payment_partner_id)
+         VALUES ($1, $2, $3, $4, NULL) RETURNING *`,
+        [slot.id, student.id, body.lessonDate, childName],
+      ).catch((err) => {
+        if (err?.code === '23505') {
+          throw new HttpError(409, 'That time already has a lesson recorded.');
+        }
+        throw err;
+      });
+
+      return {
+        booking: rows[0],
+        slot,
+        childName,
+        studentName: student.full_name,
+      };
+    });
+
+    res.status(201).json({
+      booking: {
+        id: result.booking.id,
+        lessonDate: fmtDate(result.booking.lesson_date),
+        startTime: fmtTime(result.slot.start_time),
+        durationMin: result.slot.duration_min,
+        priceCents: result.slot.price_cents,
+        childName: result.childName,
+        student: { id: student.id, name: result.studentName, email: student.email },
+      },
+    });
+  }),
+);
 
 bookingsRouter.post(
   '/',

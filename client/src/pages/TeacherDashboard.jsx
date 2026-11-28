@@ -457,6 +457,39 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
     },
   });
 
+  const searchStudents = useMutation({
+    mutationFn: (q) => api(withTeacher(`/invites/search?q=${encodeURIComponent(q)}`)),
+    onSuccess: (data) => {
+      setDialog((d) =>
+        d?.type === 'recordPastLesson'
+          ? {
+              ...d,
+              matches: data.students || [],
+              error: data.students?.length ? '' : 'No students matched that name or email.',
+            }
+          : d,
+      );
+    },
+    onError: (err) => {
+      setDialog((d) =>
+        d?.type === 'recordPastLesson' ? { ...d, matches: [], error: err.message } : d,
+      );
+    },
+  });
+
+  const recordPastLesson = useMutation({
+    mutationFn: (body) => api(withTeacher('/bookings/record'), { method: 'POST', body }),
+    onSuccess: () => {
+      toast('Past lesson recorded. Mark it complete on the Payments tab.');
+      invalidateAll();
+      queryClient.invalidateQueries({ queryKey: ['coach-payments'] });
+      setDialog(null);
+    },
+    onError: (err) => {
+      setDialog((d) => (d?.type === 'recordPastLesson' ? { ...d, error: err.message } : d));
+    },
+  });
+
   const scheduleInvite = useMutation({
     mutationFn: ({ slotId, lessonDate, email, childName }) =>
       api(withTeacher('/invites'), {
@@ -493,7 +526,21 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
     removeSlot.isPending ||
     scheduleInvite.isPending ||
     lookupStudent.isPending ||
+    searchStudents.isPending ||
+    recordPastLesson.isPending ||
     cancelInvite.isPending;
+
+  const pastLessonDates = useMemo(() => {
+    const out = [];
+    const today = todayISO();
+    for (let i = 0; i < 120; i++) {
+      // Walk back day-by-day using UTC noon dates (same as week helpers).
+      const d = new Date(`${today}T12:00:00Z`);
+      d.setUTCDate(d.getUTCDate() - i);
+      out.push(d.toISOString().slice(0, 10));
+    }
+    return out;
+  }, []);
 
   const slotsByDay = useMemo(() => {
     const map = new Map(DISPLAY_ORDER.map((d) => [d, []]));
@@ -795,7 +842,29 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
           />
         ) : (
           <div className="card open-times-card">
-            <div className="section-title">Open times · week of {weekRangeLabel(weekStart)}</div>
+            <div className="coach-toolbar">
+              <div className="section-title" style={{ marginBottom: 0 }}>
+                Open times · week of {weekRangeLabel(weekStart)}
+              </div>
+              <button
+                type="button"
+                className="btn btn-green btn-sm"
+                onClick={() =>
+                  setDialog({
+                    type: 'recordPastLesson',
+                    lessonDate: todayISO(),
+                    startTime: '16:00',
+                    query: '',
+                    matches: [],
+                    student: null,
+                    childName: '',
+                    error: '',
+                  })
+                }
+              >
+                Record past lesson
+              </button>
+            </div>
             {scheduleQuery.isLoading && <div className="loading">Loading…</div>}
             {scheduleQuery.data && (
               <OpenTimesList
@@ -977,6 +1046,183 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
             setDialog(null);
           }}
         />
+      )}
+
+      {dialog?.type === 'recordPastLesson' && (
+        <Modal
+          title={dialog.student ? 'Confirm past lesson' : 'Record past lesson'}
+          subtitle={
+            dialog.student
+              ? 'Make sure this is the right student, then save. It will show under Payments to mark complete.'
+              : 'Enter a past date and time, then find the student by name or email.'
+          }
+          onClose={() => !dialogBusy && setDialog(null)}
+        >
+          {!dialog.student ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const q = String(dialog.query || '').trim();
+                if (!dialog.lessonDate || !dialog.startTime) {
+                  setDialog((d) => ({ ...d, error: 'Pick a date and time.' }));
+                  return;
+                }
+                if (dialog.lessonDate === todayISO() && !isSlotPast(dialog.lessonDate, dialog.startTime)) {
+                  setDialog((d) => ({
+                    ...d,
+                    error: 'That time has not started yet. Use Schedule for student for upcoming lessons.',
+                  }));
+                  return;
+                }
+                if (!q) {
+                  setDialog((d) => ({ ...d, error: 'Enter a name or email to search.' }));
+                  return;
+                }
+                searchStudents.mutate(q);
+              }}
+            >
+              <div className="field">
+                <label htmlFor="record-lesson-date">Date</label>
+                <select
+                  id="record-lesson-date"
+                  value={dialog.lessonDate}
+                  onChange={(e) =>
+                    setDialog((d) => ({ ...d, lessonDate: e.target.value, error: '', matches: [] }))
+                  }
+                >
+                  {pastLessonDates.map((d) => (
+                    <option key={d} value={d}>
+                      {fmtDate(d, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="record-lesson-time">Start time</label>
+                <select
+                  id="record-lesson-time"
+                  value={dialog.startTime}
+                  onChange={(e) =>
+                    setDialog((d) => ({ ...d, startTime: e.target.value, error: '', matches: [] }))
+                  }
+                >
+                  {TIME_OPTIONS.map((t) => (
+                    <option key={t} value={t}>
+                      {fmtTime(t)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="record-lesson-query">Student name or email</label>
+                <input
+                  id="record-lesson-query"
+                  type="text"
+                  autoComplete="off"
+                  value={dialog.query}
+                  onChange={(e) =>
+                    setDialog((d) => ({
+                      ...d,
+                      query: e.target.value,
+                      error: '',
+                      matches: [],
+                      student: null,
+                      childName: '',
+                    }))
+                  }
+                />
+              </div>
+              {dialog.error && <p className="error-text">{dialog.error}</p>}
+              <button type="submit" className="btn btn-primary btn-block" disabled={dialogBusy}>
+                {searchStudents.isPending ? 'Searching…' : 'Find student'}
+              </button>
+              {dialog.matches?.length > 0 && (
+                <div style={{ marginTop: '0.75rem' }}>
+                  <p className="muted" style={{ fontSize: '13px', marginBottom: '0.5rem' }}>
+                    Select who this lesson was with:
+                  </p>
+                  {dialog.matches.map((s) => (
+                    <ModalOption
+                      key={s.id}
+                      label={s.name}
+                      description={s.email}
+                      disabled={dialogBusy}
+                      onClick={() =>
+                        setDialog((d) => ({
+                          ...d,
+                          student: s,
+                          childName: s.isParent && s.childrenNames?.length === 1 ? s.childrenNames[0] : '',
+                          error: '',
+                        }))
+                      }
+                    />
+                  ))}
+                </div>
+              )}
+            </form>
+          ) : (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (dialog.student.isParent && !String(dialog.childName || '').trim()) {
+                  setDialog((d) => ({ ...d, error: 'Select which child this lesson was for.' }));
+                  return;
+                }
+                recordPastLesson.mutate({
+                  lessonDate: dialog.lessonDate,
+                  startTime: dialog.startTime,
+                  studentId: dialog.student.id,
+                  childName: dialog.student.isParent ? dialog.childName : null,
+                });
+              }}
+            >
+              <p style={{ margin: '0 0 0.9rem', fontSize: '14px' }}>
+                Record{' '}
+                <strong>
+                  {fmtDate(dialog.lessonDate, { weekday: 'short', month: 'short', day: 'numeric' })} ·{' '}
+                  {fmtTime(dialog.startTime)}
+                </strong>{' '}
+                with <strong>{dialog.student.name}</strong> ({dialog.student.email})?
+              </p>
+              {dialog.student.isParent && (
+                <div className="field">
+                  <label htmlFor="record-lesson-child">Child</label>
+                  <select
+                    id="record-lesson-child"
+                    required
+                    value={dialog.childName}
+                    onChange={(e) =>
+                      setDialog((d) => ({ ...d, childName: e.target.value, error: '' }))
+                    }
+                  >
+                    <option value="">Select a child</option>
+                    {(dialog.student.childrenNames || []).map((name) => (
+                      <option key={name} value={name}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              {dialog.error && <p className="error-text">{dialog.error}</p>}
+              <div className="modal-actions-half" style={{ width: '100%', marginLeft: 0, marginTop: '0.75rem' }}>
+                <button type="submit" className="btn btn-primary" disabled={dialogBusy}>
+                  {recordPastLesson.isPending ? 'Saving…' : 'Record lesson'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={dialogBusy}
+                  onClick={() =>
+                    setDialog((d) => ({ ...d, student: null, childName: '', error: '' }))
+                  }
+                >
+                  Back
+                </button>
+              </div>
+            </form>
+          )}
+        </Modal>
       )}
 
       {dialog?.type === 'scheduleStudent' && (
