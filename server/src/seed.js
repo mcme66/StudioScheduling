@@ -2,7 +2,7 @@ import bcrypt from 'bcryptjs';
 import { pool, query } from './db.js';
 import { todayISO, getMonday, dateForWeekday, addWeeks, addDays, weekdayOf } from './utils/week.js';
 import { allocatePartnerCode, orderedPair, syncChildPartnerCodes } from './utils/partners.js';
-import { listTaughtLessons, loadStudioStudentIdSet } from './utils/taughtLessons.js';
+import { listTaughtLessons } from './utils/taughtLessons.js';
 import { feeForLesson, loadFloorFeeRates } from './utils/floorFees.js';
 
 /**
@@ -18,32 +18,17 @@ async function upsertStudio({
   description,
   floorFeePercent = null,
   floorFeeFlatCents = null,
-  studioStudentFloorFeePercent = null,
-  studioStudentFloorFeeCents = null,
 }) {
   const { rows } = await query(
-    `INSERT INTO studios (
-       name, slug, description, floor_fee_percent, floor_fee_flat_cents,
-       studio_student_floor_fee_percent, studio_student_floor_fee_cents
-     )
-     VALUES ($1, $2, $3, COALESCE($4, 0), COALESCE($5, 0), COALESCE($6, 0), COALESCE($7, 0))
+    `INSERT INTO studios (name, slug, description, floor_fee_percent, floor_fee_flat_cents)
+     VALUES ($1, $2, $3, COALESCE($4, 0), COALESCE($5, 0))
      ON CONFLICT (slug) DO UPDATE SET
        name = EXCLUDED.name,
        description = EXCLUDED.description,
        floor_fee_percent = COALESCE($4, studios.floor_fee_percent),
-       floor_fee_flat_cents = COALESCE($5, studios.floor_fee_flat_cents),
-       studio_student_floor_fee_percent = COALESCE($6, studios.studio_student_floor_fee_percent),
-       studio_student_floor_fee_cents = COALESCE($7, studios.studio_student_floor_fee_cents)
+       floor_fee_flat_cents = COALESCE($5, studios.floor_fee_flat_cents)
      RETURNING id`,
-    [
-      name,
-      slug,
-      description,
-      floorFeePercent,
-      floorFeeFlatCents,
-      studioStudentFloorFeePercent,
-      studioStudentFloorFeeCents,
-    ],
+    [name, slug, description, floorFeePercent, floorFeeFlatCents],
   );
   return rows[0].id;
 }
@@ -332,11 +317,8 @@ async function ensureCharge({ studioId, teacherId, bookingId, lessonDate, status
     (l) => l.bookingId === bookingId,
   );
   if (!lesson) return;
-  const [rates, studioStudentIds] = await Promise.all([
-    loadFloorFeeRates(studioId),
-    loadStudioStudentIdSet(studioId),
-  ]);
-  const floorFeeCents = feeForLesson(lesson, studioStudentIds, rates);
+  const rates = await loadFloorFeeRates(studioId);
+  const floorFeeCents = feeForLesson(lesson, rates);
   const { rows } = await query(
     `INSERT INTO lesson_completions (
        studio_id, teacher_id, slot_id, booking_id, student_id, child_name, lesson_date,
@@ -384,8 +366,6 @@ async function seed() {
       'Private dance lessons in a welcoming island-style studio. Book one-off sessions or request a weekly spot.',
     floorFeePercent: 20,
     floorFeeFlatCents: 1000,
-    studioStudentFloorFeePercent: 0,
-    studioStudentFloorFeeCents: 1000,
   });
   const rhythmId = await upsertStudio({
     name: 'Rhythm Room',

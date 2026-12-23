@@ -6,11 +6,14 @@ import { requireAuth } from '../middleware/auth.js';
 import { resolveScheduleTeacherId } from '../middleware/scheduleTeacher.js';
 import { resolveBookerStudentId } from '../utils/booker.js';
 import { addDays, isLessonPast, isValidDateStr, todayISO } from '../utils/week.js';
-import { listTaughtLessons, loadStudioStudentIdSet } from '../utils/taughtLessons.js';
+import { listTaughtLessons } from '../utils/taughtLessons.js';
 import { feeForLesson, loadFloorFeeRates } from '../utils/floorFees.js';
+import { insertCharges, lessonPayers, partnerOf } from '../services/lessonPartners.js';
+import { applyLateFees } from '../services/lateFees.js';
 import {
   notifyPaymentReported,
   notifyStudentPaymentConfirmed,
+  notifyStudentLateFeeWaived,
   notifyStudentPaymentNotFound,
   notifyStudentsCharged,
   retractPaymentReported,
@@ -110,6 +113,7 @@ function mapToComplete(lesson) {
     key: lessonKey(lesson),
     bookingId: lesson.bookingId,
     recurringAssignmentId: lesson.recurringAssignmentId,
+    studentId: lesson.studentId,
     lessonDate: lesson.lessonDate,
     startTime: lesson.startTime,
     durationMin: lesson.durationMin,
@@ -121,13 +125,17 @@ function mapToComplete(lesson) {
   };
 }
 
-function mapCharge(row) {
+/** Late fees belong to the studio: only the studio owner sees them, never the coach. */
+function mapCharge(row, { showLateFee = false } = {}) {
   return {
     id: row.id,
     studentId: row.student_id,
     studentName: row.student_name,
     amountCents: row.amount_cents,
     floorFeeCents: row.floor_fee_cents,
+    ...(showLateFee
+      ? { lateFeeCents: row.late_fee_cents || 0, lateFeeWaivedCents: row.late_fee_waived_cents || 0 }
+      : {}),
     status: row.status,
     method: row.method || null,
     reportedAt: row.reported_at,
@@ -136,6 +144,12 @@ function mapCharge(row) {
     settled: row.settlement_id != null,
   };
 }
+
+/** What the student owes in total: their share of the lesson plus any late fee. */
+const owedCents = (row) => row.amount_cents + (row.late_fee_cents || 0);
+
+/** Lets services run their statements inside this transaction. */
+const runIn = (client) => (sql, params) => client.query(sql, params);
 
 async function loadCoachSummary(teacherId) {
   const { rows } = await query(
@@ -173,6 +187,8 @@ paymentsRouter.get(
   requireAuth,
   asyncHandler(async (req, res) => {
     const ctx = await resolveCoach(req);
+    const showLateFee = req.user.role === 'studio_owner';
+    if (ctx.managed) await applyLateFees({ teacherId: ctx.teacherId });
     const today = todayISO();
     const lookback = addDays(today, -COMPLETE_LOOKBACK_DAYS);
     const since = ctx.since || today;
@@ -195,7 +211,8 @@ paymentsRouter.get(
       .reverse();
 
     const { rows: completionRows } = await query(
-      `SELECT lc.*, st.full_name AS student_name, pp.full_name AS partner_name
+      `SELECT lc.*, st.full_name AS student_name,
+              COALESCE(pp.full_name, lc.payment_partner_name) AS partner_name
          FROM lesson_completions lc
          JOIN students st ON st.id = lc.student_id
          LEFT JOIN students pp ON pp.id = lc.payment_partner_id
@@ -215,16 +232,16 @@ paymentsRouter.get(
     const chargesByCompletion = new Map();
     if (ids.length) {
       const { rows: chargeRows } = await query(
-        `SELECT sc.*, st.full_name AS student_name
+        `SELECT sc.*, COALESCE(st.full_name, sc.payer_name) AS student_name
            FROM student_charges sc
-           JOIN students st ON st.id = sc.student_id
+           LEFT JOIN students st ON st.id = sc.student_id
           WHERE sc.lesson_completion_id = ANY($1::int[])
           ORDER BY sc.id`,
         [ids],
       );
       for (const c of chargeRows) {
         if (!chargesByCompletion.has(c.lesson_completion_id)) chargesByCompletion.set(c.lesson_completion_id, []);
-        chargesByCompletion.get(c.lesson_completion_id).push(mapCharge(c));
+        chargesByCompletion.get(c.lesson_completion_id).push(mapCharge(c, { showLateFee }));
       }
     }
 
@@ -232,6 +249,9 @@ paymentsRouter.get(
       const charges = chargesByCompletion.get(r.id) || [];
       return {
         id: r.id,
+        bookingId: r.booking_id ?? null,
+        recurringAssignmentId: r.recurring_assignment_id ?? null,
+        studentId: r.student_id,
         status: r.status,
         noShow: Boolean(r.no_show),
         lessonDate: fmtDate(r.lesson_date),
@@ -244,6 +264,7 @@ paymentsRouter.get(
         paymentPartnerName: r.partner_name || null,
         charges,
         canUndo: charges.every((c) => c.status !== 'paid'),
+        canChangePartner: r.status === 'charged' && charges.every((c) => c.status === 'due'),
       };
     });
 
@@ -284,19 +305,13 @@ async function findLesson(ctx, ref) {
   return lesson;
 }
 
-/** Split cents between booker and partner; the booker takes the odd cent. */
-function splitCents(total) {
-  const partner = Math.floor(total / 2);
-  return [total - partner, partner];
-}
-
 async function insertCompletion(client, ctx, lesson, { status, floorFeeCents, role, noShow = false }) {
   const { rows } = await client.query(
     `INSERT INTO lesson_completions (
        studio_id, teacher_id, slot_id, booking_id, recurring_assignment_id, student_id,
-       payment_partner_id, child_name, lesson_date, start_time, duration_min, price_cents,
-       floor_fee_cents, status, completed_by_role, no_show
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+       payment_partner_id, payment_partner_name, child_name, lesson_date, start_time, duration_min,
+       price_cents, floor_fee_cents, status, completed_by_role, no_show
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
      RETURNING id`,
     [
       ctx.studioId,
@@ -306,6 +321,7 @@ async function insertCompletion(client, ctx, lesson, { status, floorFeeCents, ro
       lesson.recurringAssignmentId,
       lesson.studentId,
       lesson.paymentPartnerId,
+      lesson.paymentPartnerId ? null : lesson.paymentPartnerName,
       lesson.childName,
       lesson.lessonDate,
       lesson.startTime,
@@ -344,26 +360,15 @@ paymentsRouter.post(
     }
     const priceCents = body.priceCents ?? lesson.priceCents;
     const chargedLesson = { ...lesson, priceCents };
-    const [rates, studioStudentIds] = await Promise.all([
-      loadFloorFeeRates(ctx.studioId),
-      loadStudioStudentIdSet(ctx.studioId),
-    ]);
-    const floorFeeCents = feeForLesson(chargedLesson, studioStudentIds, rates);
+    const rates = await loadFloorFeeRates(ctx.studioId);
+    const floorFeeCents = feeForLesson(chargedLesson, rates);
 
-    const payers = chargedLesson.paymentPartnerId
-      ? (() => {
-          const [bookerAmount, partnerAmount] = splitCents(priceCents);
-          const [bookerFee, partnerFee] = splitCents(floorFeeCents);
-          return [
-            { studentId: chargedLesson.studentId, amountCents: bookerAmount, floorFeeCents: bookerFee },
-            {
-              studentId: chargedLesson.paymentPartnerId,
-              amountCents: partnerAmount,
-              floorFeeCents: partnerFee,
-            },
-          ];
-        })()
-      : [{ studentId: chargedLesson.studentId, amountCents: priceCents, floorFeeCents }];
+    const payers = lessonPayers({
+      studentId: chargedLesson.studentId,
+      partner: partnerOf(chargedLesson),
+      priceCents,
+      floorFeeCents,
+    });
 
     const noShow = Boolean(body.noShow);
     const completionId = await withTransaction(async (client) => {
@@ -373,13 +378,7 @@ paymentsRouter.post(
         role: req.user.role,
         noShow,
       });
-      for (const p of payers) {
-        await client.query(
-          `INSERT INTO student_charges (lesson_completion_id, student_id, amount_cents, floor_fee_cents)
-           VALUES ($1, $2, $3, $4)`,
-          [id, p.studentId, p.amountCents, p.floorFeeCents],
-        );
-      }
+      await insertCharges(client, id, payers);
       return id;
     });
 
@@ -452,6 +451,7 @@ paymentsRouter.post(
     const id = parseId(req.params.id, 'charge');
     const body = coachMethodSchema.parse(req.body ?? {});
     const charge = await withTransaction(async (client) => {
+      await applyLateFees({ chargeId: id }, runIn(client));
       const row = await loadCoachCharge(client, ctx, id);
       if (row.status === 'paid') throw new HttpError(400, 'This charge is already paid.');
       const method = body.method || row.method;
@@ -478,14 +478,16 @@ paymentsRouter.post(
       }
       return row;
     });
-    await notifyStudentPaymentConfirmed({
-      studentId: charge.student_id,
-      teacherId: ctx.teacherId,
-      amountCents: charge.amount_cents,
-      lessonDate: fmtDate(charge.lesson_date),
-      startTime: fmtTime(charge.start_time),
-      byStudio: req.user.role === 'studio_owner',
-    });
+    if (charge.student_id) {
+      await notifyStudentPaymentConfirmed({
+        studentId: charge.student_id,
+        teacherId: ctx.teacherId,
+        amountCents: owedCents(charge),
+        lessonDate: fmtDate(charge.lesson_date),
+        startTime: fmtTime(charge.start_time),
+        byStudio: req.user.role === 'studio_owner',
+      });
+    }
     res.json({ ok: true });
   }),
 );
@@ -513,6 +515,42 @@ paymentsRouter.post(
   }),
 );
 
+/** Studio owner only: drop a charge's late fee, before or after the student pays. */
+paymentsRouter.post(
+  '/coach/charges/:id/waive-late-fee',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    if (req.user.role !== 'studio_owner') {
+      throw new HttpError(403, 'Only the studio can waive late fees.');
+    }
+    const ctx = await resolveCoach(req);
+    const id = parseId(req.params.id, 'charge');
+    const charge = await withTransaction(async (client) => {
+      const row = await loadCoachCharge(client, ctx, id);
+      if (!row.late_fee_cents) throw new HttpError(400, 'This charge has no late fee to waive.');
+      await client.query(
+        `UPDATE student_charges
+            SET late_fee_waived_cents = late_fee_waived_cents + late_fee_cents,
+                late_fee_cents = 0,
+                late_fee_waived_at = now()
+          WHERE id = $1`,
+        [id],
+      );
+      return row;
+    });
+    if (charge.student_id) {
+      await notifyStudentLateFeeWaived({
+        studentId: charge.student_id,
+        teacherId: ctx.teacherId,
+        lateFeeCents: charge.late_fee_cents,
+        lessonDate: fmtDate(charge.lesson_date),
+        startTime: fmtTime(charge.start_time),
+      });
+    }
+    res.json({ ok: true, waivedCents: charge.late_fee_cents });
+  }),
+);
+
 paymentsRouter.post(
   '/coach/charges/:id/not-found',
   requireAuth,
@@ -528,15 +566,17 @@ paymentsRouter.post(
       );
       return row;
     });
-    await notifyStudentPaymentNotFound({
-      studentId: charge.student_id,
-      teacherId: ctx.teacherId,
-      amountCents: charge.amount_cents,
-      method: charge.method,
-      lessonDate: fmtDate(charge.lesson_date),
-      startTime: fmtTime(charge.start_time),
-      byStudio: req.user.role === 'studio_owner',
-    });
+    if (charge.student_id) {
+      await notifyStudentPaymentNotFound({
+        studentId: charge.student_id,
+        teacherId: ctx.teacherId,
+        amountCents: owedCents(charge),
+        method: charge.method,
+        lessonDate: fmtDate(charge.lesson_date),
+        startTime: fmtTime(charge.start_time),
+        byStudio: req.user.role === 'studio_owner',
+      });
+    }
     res.json({ ok: true });
   }),
 );
@@ -548,11 +588,14 @@ paymentsRouter.get(
   requireAuth,
   asyncHandler(async (req, res) => {
     const studentId = await resolveBookerStudentId(req.user);
+    await applyLateFees({ studentId });
     const { rows } = await query(
-      `SELECT sc.id, sc.student_id, sc.amount_cents, sc.status, sc.method, sc.reported_at, sc.paid_at,
+      `SELECT sc.id, sc.student_id, sc.amount_cents, sc.late_fee_cents, sc.status, sc.method,
+              sc.reported_at, sc.paid_at,
               lc.lesson_date, lc.start_time, lc.duration_min, lc.price_cents, lc.child_name, lc.no_show,
-              lc.student_id AS booker_id, lc.payment_partner_id,
-              bk.full_name AS booker_name, pp.full_name AS partner_name,
+              lc.student_id AS booker_id,
+              bk.full_name AS booker_name,
+              COALESCE(pp.full_name, lc.payment_partner_name) AS partner_name,
               t.id AS teacher_id, t.full_name AS teacher_name
          FROM student_charges sc
          JOIN lesson_completions lc ON lc.id = sc.lesson_completion_id
@@ -566,12 +609,14 @@ paymentsRouter.get(
     );
     const charges = rows.map((r) => {
       const isBooker = r.student_id === r.booker_id;
-      const splitWith = r.payment_partner_id ? (isBooker ? r.partner_name : r.booker_name) : null;
+      const splitWith = r.partner_name ? (isBooker ? r.partner_name : r.booker_name) : null;
       return {
         id: r.id,
         status: r.status,
         method: r.method || null,
-        amountCents: r.amount_cents,
+        amountCents: owedCents(r),
+        lessonAmountCents: r.amount_cents,
+        lateFeeCents: r.late_fee_cents || 0,
         priceCents: r.price_cents,
         noShow: Boolean(r.no_show),
         reportedAt: r.reported_at,
@@ -601,6 +646,7 @@ paymentsRouter.post(
     const id = parseId(req.params.id, 'charge');
     const { method } = studentMethodSchema.parse(req.body);
     const charge = await withTransaction(async (client) => {
+      await applyLateFees({ chargeId: id, studentId }, runIn(client));
       const { rows } = await client.query(
         `SELECT sc.*, lc.teacher_id, lc.lesson_date, lc.start_time, lc.child_name,
                 lc.student_id AS booker_id, t.full_name AS teacher_name
@@ -627,7 +673,7 @@ paymentsRouter.post(
       managed: ctx.managed,
       studentId,
       childName: charge.student_id === charge.booker_id ? charge.child_name : null,
-      amountCents: charge.amount_cents,
+      amountCents: owedCents(charge),
       method,
       lessonDate: fmtDate(charge.lesson_date),
       startTime: fmtTime(charge.start_time),

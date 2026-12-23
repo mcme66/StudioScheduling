@@ -1,7 +1,9 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { query, withTransaction } from '../db.js';
+import { env } from '../env.js';
 import { sanitizeRichText } from '../utils/sanitizeHtml.js';
+import { applyDefaultPriceToLessons } from '../utils/lessonPrice.js';
 import {
   assignCoachTier,
   createCoachTier,
@@ -13,17 +15,11 @@ import {
 import { asyncHandler, HttpError } from '../middleware/error.js';
 import { requireRole } from '../middleware/auth.js';
 import { addDays, addWeeks, getMonday, isValidDateStr, todayISO, weekdayOf } from '../utils/week.js';
-import {
-  weeksOverlappingRange,
-  loadStudioStudentIdSet,
-  studentHasLessonAtStudio,
-} from '../utils/taughtLessons.js';
-import {
-  latestCompletedLessonByStudent,
-  listCompletedLessons,
-  listRecentStudioStudents,
-} from '../utils/completedLessons.js';
+import { weeksOverlappingRange } from '../utils/taughtLessons.js';
+import { coachRatesOf } from '../utils/floorFees.js';
+import { listCompletedLessons } from '../utils/completedLessons.js';
 import { notifyCoachSettled } from '../services/notifications.js';
+import { applyLateFees } from '../services/lateFees.js';
 import {
   listRooms,
   listClassSchedules,
@@ -130,8 +126,8 @@ const studioSchema = z.object({
   description: z.string().max(2000).optional().or(z.literal('')),
   floorFeePercent: z.number().min(0).max(100).optional(),
   floorFeeFlatCents: z.number().int().min(0).max(10_000_000).optional(),
-  studioStudentFloorFeePercent: z.number().min(0).max(100).optional(),
-  studioStudentFloorFeeCents: z.number().int().min(0).max(10_000_000).optional(),
+  lateFeePercent: z.number().min(0).max(100).optional(),
+  lateFeeAfterHours: z.number().int().min(1, 'Late fees need at least 1 hour.').max(8760).optional(),
   showManagedLabel: z.boolean().optional(),
 });
 
@@ -191,8 +187,7 @@ async function ownerStudioId(userId) {
 async function loadStudioPayload(studioId) {
   const { rows: studioRows } = await query(
     `SELECT id, name, slug, description, floor_fee_percent, floor_fee_flat_cents,
-            studio_student_floor_fee_percent, studio_student_floor_fee_cents,
-            show_managed_label
+            late_fee_percent, late_fee_after_hours, show_managed_label
        FROM studios WHERE id = $1`,
     [studioId],
   );
@@ -201,6 +196,7 @@ async function loadStudioPayload(studioId) {
 
   const { rows: teachers } = await query(
     `SELECT t.id, t.full_name, t.bio, t.is_active, ts.owner_managed, ts.floor_fee_exempt,
+            ts.floor_fee_percent, ts.floor_fee_flat_cents,
             ct.id AS tier_id, ct.name AS tier_name
        FROM teachers t
        JOIN teacher_studios ts ON ts.teacher_id = t.id
@@ -224,8 +220,8 @@ async function loadStudioPayload(studioId) {
       description: studio.description || null,
       floorFeePercent: Number(studio.floor_fee_percent) || 0,
       floorFeeFlatCents: Number(studio.floor_fee_flat_cents) || 0,
-      studioStudentFloorFeePercent: Number(studio.studio_student_floor_fee_percent) || 0,
-      studioStudentFloorFeeCents: Number(studio.studio_student_floor_fee_cents) || 0,
+      lateFeePercent: Number(studio.late_fee_percent) || 0,
+      lateFeeAfterHours: Number(studio.late_fee_after_hours) || 24,
       showManagedLabel: studio.show_managed_label === true,
     },
     rooms,
@@ -238,6 +234,8 @@ async function loadStudioPayload(studioId) {
       isActive: t.is_active === true,
       ownerManaged: t.owner_managed === true,
       floorFeeExempt: t.floor_fee_exempt === true,
+      floorFeePercent: t.floor_fee_percent == null ? null : Number(t.floor_fee_percent),
+      floorFeeFlatCents: t.floor_fee_flat_cents == null ? null : Number(t.floor_fee_flat_cents),
       tierId: t.tier_id || null,
       tierName: t.tier_name || null,
     })),
@@ -315,6 +313,31 @@ ownerRouter.patch(
   }),
 );
 
+const coachRatesSchema = z.object({
+  floorFeePercent: z.number().min(0).max(100).nullable(),
+  floorFeeFlatCents: z.number().int().min(0).max(10_000_000).nullable(),
+});
+
+ownerRouter.patch(
+  '/teachers/:teacherId/floor-fee-rates',
+  asyncHandler(async (req, res) => {
+    const teacherId = Number(req.params.teacherId);
+    if (!Number.isInteger(teacherId) || teacherId <= 0) {
+      throw new HttpError(400, 'Invalid coach.');
+    }
+    const { floorFeePercent, floorFeeFlatCents } = coachRatesSchema.parse(req.body);
+    const studioId = await ownerStudioId(req.user.id);
+    const { rowCount } = await query(
+      `UPDATE teacher_studios
+          SET floor_fee_percent = $1, floor_fee_flat_cents = $2
+        WHERE teacher_id = $3 AND studio_id = $4`,
+      [floorFeePercent, floorFeeFlatCents, teacherId, studioId],
+    );
+    if (!rowCount) throw new HttpError(404, 'That coach is not at your studio.');
+    res.json(await loadStudioPayload(studioId));
+  }),
+);
+
 ownerRouter.get(
   '/balances',
   asyncHandler(async (req, res) => {
@@ -365,9 +388,10 @@ ownerRouter.get(
   asyncHandler(async (req, res) => {
     const studioId = await ownerStudioId(req.user.id);
     const { rows } = await query(
-      `SELECT lc.id AS completion_id, lc.teacher_id, t.full_name AS teacher_name,
+      `SELECT lc.id AS completion_id, lc.teacher_id, t.full_name AS teacher_name, lc.student_id,
               lc.lesson_date, lc.start_time, lc.duration_min, lc.price_cents, lc.child_name,
-              st.full_name AS student_name, pp.full_name AS partner_name,
+              st.full_name AS student_name,
+              COALESCE(pp.full_name, lc.payment_partner_name) AS partner_name,
               sc.collected_by,
               SUM(sc.amount_cents)::int AS paid_cents,
               SUM(sc.floor_fee_cents)::int AS floor_fee_cents,
@@ -381,7 +405,7 @@ ownerRouter.get(
         WHERE lc.studio_id = $1
           AND sc.status = 'paid'
           AND sc.settlement_id IS NULL
-        GROUP BY lc.id, t.full_name, st.full_name, pp.full_name, sc.collected_by
+        GROUP BY lc.id, t.full_name, st.full_name, pp.full_name, lc.payment_partner_name, sc.collected_by
         ORDER BY lc.lesson_date, lc.start_time, lc.id`,
       [studioId],
     );
@@ -394,6 +418,7 @@ ownerRouter.get(
       startTime: fmtTime(r.start_time),
       durationMin: r.duration_min,
       priceCents: r.price_cents,
+      studentId: r.student_id,
       studentName: r.student_name,
       childName: r.child_name || null,
       paymentPartnerName: r.partner_name || null,
@@ -546,6 +571,9 @@ ownerRouter.patch(
        RETURNING ${COACH_PROFILE_COLUMNS}`,
       values,
     );
+    if (data.defaultPriceCents !== undefined) {
+      await applyDefaultPriceToLessons(teacherId, data.defaultPriceCents);
+    }
     res.json({ profile: mapCoachProfile(rows[0]) });
   }),
 );
@@ -821,13 +849,13 @@ ownerRouter.patch(
       sets.push(`floor_fee_flat_cents = $${i++}`);
       values.push(data.floorFeeFlatCents);
     }
-    if (data.studioStudentFloorFeePercent !== undefined) {
-      sets.push(`studio_student_floor_fee_percent = $${i++}`);
-      values.push(data.studioStudentFloorFeePercent);
+    if (data.lateFeePercent !== undefined) {
+      sets.push(`late_fee_percent = $${i++}`);
+      values.push(data.lateFeePercent);
     }
-    if (data.studioStudentFloorFeeCents !== undefined) {
-      sets.push(`studio_student_floor_fee_cents = $${i++}`);
-      values.push(data.studioStudentFloorFeeCents);
+    if (data.lateFeeAfterHours !== undefined) {
+      sets.push(`late_fee_after_hours = $${i++}`);
+      values.push(data.lateFeeAfterHours);
     }
     if (data.showManagedLabel !== undefined) {
       sets.push(`show_managed_label = $${i++}`);
@@ -858,8 +886,6 @@ ownerRouter.get(
     const payload = await loadStudioPayload(studioId);
     const percent = payload.studio.floorFeePercent;
     const flatCents = payload.studio.floorFeeFlatCents;
-    const studioStudentPercent = payload.studio.studioStudentFloorFeePercent;
-    const studioStudentFlatCents = payload.studio.studioStudentFloorFeeCents;
     const { lessons, awaitingCount } = await listCompletedLessons({ studioId, from, to });
 
     const byTeacher = new Map(
@@ -870,6 +896,7 @@ ownerRouter.get(
           fullName: t.fullName,
           isActive: t.isActive,
           floorFeeExempt: t.floorFeeExempt,
+          ownRates: coachRatesOf(t.floorFeePercent, t.floorFeeFlatCents) != null,
           lessonCount: 0,
           revenueCents: 0,
           floorFeeCents: 0,
@@ -912,8 +939,6 @@ ownerRouter.get(
       to,
       percent,
       flatCents,
-      studioStudentFloorFeePercent: studioStudentPercent,
-      studioStudentFloorFeeCents: studioStudentFlatCents,
       studioTotalCents: coaches.reduce((sum, c) => sum + c.floorFeeCents, 0),
       awaitingCount,
       coaches,
@@ -929,106 +954,77 @@ ownerRouter.get(
 );
 
 ownerRouter.get(
-  '/recent-students',
-  asyncHandler(async (req, res) => {
-    const studioId = await ownerStudioId(req.user.id);
-    const students = await listRecentStudioStudents(studioId);
-    res.json({ students });
-  }),
-);
-
-const attendanceSchema = z.object({
-  attends: z.boolean(),
-});
-
-ownerRouter.patch(
-  '/students/:studentId/attendance',
-  asyncHandler(async (req, res) => {
-    const studioId = await ownerStudioId(req.user.id);
-    const studentId = Number(req.params.studentId);
-    if (!Number.isInteger(studentId) || studentId < 1) {
-      throw new HttpError(400, 'Invalid student.');
-    }
-    const { attends } = attendanceSchema.parse(req.body);
-    if (!(await studentHasLessonAtStudio(studioId, studentId))) {
-      throw new HttpError(400, 'That student has not taken a lesson at this studio.');
-    }
-
-    if (attends) {
-      await query(
-        `INSERT INTO studio_student_marks (studio_id, student_id)
-         VALUES ($1, $2)
-         ON CONFLICT (studio_id, student_id) DO NOTHING`,
-        [studioId, studentId],
-      );
-    } else {
-      await query(
-        'DELETE FROM studio_student_marks WHERE studio_id = $1 AND student_id = $2',
-        [studioId, studentId],
-      );
-    }
-
-    const { rows } = await query(
-      `SELECT home_studio_id = $1 AS selected_by_student,
-              EXISTS (
-                SELECT 1 FROM studio_student_marks m
-                 WHERE m.studio_id = $1 AND m.student_id = $2
-              ) AS marked_by_owner
-         FROM students
-        WHERE id = $2`,
-      [studioId, studentId],
-    );
-    if (!rows[0]) throw new HttpError(404, 'Student not found.');
-    const selectedByStudent = rows[0].selected_by_student === true;
-    const markedByOwner = rows[0].marked_by_owner === true;
-    res.json({
-      studentId,
-      markedByOwner,
-      selectedByStudent,
-      reducedFeeApplies: selectedByStudent || markedByOwner,
-    });
-  }),
-);
-
-ownerRouter.get(
   '/dashboard',
   asyncHandler(async (req, res) => {
     const studioId = await ownerStudioId(req.user.id);
     const { preset } = dashboardQuerySchema.parse(req.query);
     const window = dashboardWindow(preset);
-    const [{ lessons, awaitingCount }, studioStudentIds] = await Promise.all([
+    await applyLateFees({ studioId });
+    const [{ lessons, awaitingCount }, collected, pending, lateFees] = await Promise.all([
       listCompletedLessons({ studioId, from: window.from, to: window.to }),
-      loadStudioStudentIdSet(studioId),
+      // Floor fees count as collected on the day the owner settles the lesson:
+      // "Floor Fee Received" (coach collected) or "Payout Sent" (studio kept its fee).
+      query(
+        `SELECT (ss.created_at AT TIME ZONE $4)::date::text AS day,
+                SUM(sc.floor_fee_cents)::int AS cents
+           FROM student_charges sc
+           JOIN studio_settlements ss ON ss.id = sc.settlement_id
+          WHERE ss.studio_id = $1
+            AND (ss.created_at AT TIME ZONE $4)::date BETWEEN $2::date AND $3::date
+          GROUP BY 1`,
+        [studioId, window.from, window.to, env.teacherDailyScheduleTimezone],
+      ),
+      query(
+        `SELECT COALESCE(SUM(sc.floor_fee_cents), 0)::int AS cents
+           FROM student_charges sc
+           JOIN lesson_completions lc ON lc.id = sc.lesson_completion_id
+          WHERE lc.studio_id = $1 AND sc.status = 'paid' AND sc.settlement_id IS NULL`,
+        [studioId],
+      ),
+      // Late fees are collected with the student's payment, so they count on the day it's marked paid.
+      query(
+        `SELECT COALESCE(SUM(sc.late_fee_cents) FILTER (
+                  WHERE sc.status = 'paid'
+                    AND (sc.paid_at AT TIME ZONE $4)::date BETWEEN $2::date AND $3::date
+                ), 0)::int AS collected_cents,
+                COALESCE(SUM(sc.late_fee_cents) FILTER (WHERE sc.status <> 'paid'), 0)::int AS unpaid_cents
+           FROM student_charges sc
+           JOIN lesson_completions lc ON lc.id = sc.lesson_completion_id
+          WHERE lc.studio_id = $1 AND sc.late_fee_cents > 0`,
+        [studioId, window.from, window.to, env.teacherDailyScheduleTimezone],
+      ),
     ]);
 
     const keys = seriesKeys(window.from, window.to, window.bucket);
     const seriesMap = new Map(
       keys.map((key) => [
         key,
-        { key, label: seriesLabel(key, window.bucket, window.to), lessons: 0, floorFeeCents: 0, studioStudentLessons: 0 },
+        { key, label: seriesLabel(key, window.bucket, window.to), lessons: 0, floorFeeCents: 0 },
       ]),
     );
 
-    let floorFeeCents = 0;
     let revenueCents = 0;
-    let studioStudentLessons = 0;
     const students = new Set();
     const coaches = new Set();
 
+    let floorFeeCents = 0;
     for (const lesson of lessons) {
-      const isMember = studioStudentIds.has(lesson.studentId);
-      const fee = lesson.floorFeeCents;
-      floorFeeCents += fee;
       revenueCents += lesson.priceCents;
-      if (isMember) studioStudentLessons += 1;
       students.add(lesson.studentId);
       coaches.add(lesson.teacherId);
       const point = seriesMap.get(bucketKey(lesson.lessonDate, window.bucket));
-      if (point) {
-        point.lessons += 1;
-        point.floorFeeCents += fee;
-        if (isMember) point.studioStudentLessons += 1;
+      if (point) point.lessons += 1;
+      // Untracked coaches never settle on Requests; their fee counts once the lesson has ended.
+      if (lesson.source === 'scheduled') {
+        floorFeeCents += lesson.floorFeeCents;
+        if (point) point.floorFeeCents += lesson.floorFeeCents;
       }
+    }
+
+    for (const row of collected.rows) {
+      floorFeeCents += row.cents;
+      const point = seriesMap.get(bucketKey(row.day, window.bucket));
+      if (point) point.floorFeeCents += row.cents;
     }
 
     res.json({
@@ -1038,90 +1034,15 @@ ownerRouter.get(
       bucket: window.bucket,
       lessons: lessons.length,
       uniqueStudents: students.size,
-      studioStudentLessons,
-      guestLessons: lessons.length - studioStudentLessons,
       floorFeeCents,
+      floorFeesPendingCents: pending.rows[0].cents,
+      lateFeesCollectedCents: lateFees.rows[0].collected_cents,
+      lateFeesUnpaidCents: lateFees.rows[0].unpaid_cents,
       revenueCents,
       coachesTeaching: coaches.size,
       awaitingCount,
       series: [...seriesMap.values()],
     });
-  }),
-);
-
-ownerRouter.get(
-  '/studio-students',
-  asyncHandler(async (req, res) => {
-    const studioId = await ownerStudioId(req.user.id);
-    const { rows } = await query(
-      `SELECT s.id, s.full_name, s.email, s.phone,
-              s.home_studio_id = $1 AS selected_by_student,
-              EXISTS (
-                SELECT 1 FROM studio_student_marks m
-                 WHERE m.studio_id = $1 AND m.student_id = s.id
-              ) AS marked_by_owner
-         FROM students s
-        WHERE s.home_studio_id = $1
-           OR EXISTS (
-             SELECT 1 FROM studio_student_marks m
-              WHERE m.studio_id = $1 AND m.student_id = s.id
-           )
-        ORDER BY s.full_name`,
-      [studioId],
-    );
-    const latest = await latestCompletedLessonByStudent(studioId);
-    res.json({
-      students: rows.map((r) => {
-        const last = latest.get(r.id);
-        return {
-          studentId: r.id,
-          fullName: r.full_name,
-          email: r.email,
-          phone: r.phone || null,
-          selectedByStudent: r.selected_by_student === true,
-          markedByOwner: r.marked_by_owner === true,
-          lastLessonDate: last?.lessonDate || null,
-          childName: last?.childName || null,
-        };
-      }),
-    });
-  }),
-);
-
-ownerRouter.post(
-  '/students/:studentId/deactivate',
-  asyncHandler(async (req, res) => {
-    const studioId = await ownerStudioId(req.user.id);
-    const studentId = Number(req.params.studentId);
-    if (!Number.isInteger(studentId) || studentId < 1) {
-      throw new HttpError(400, 'Invalid student.');
-    }
-    const { rows } = await query(
-      `SELECT home_studio_id = $1 AS selected_by_student,
-              EXISTS (
-                SELECT 1 FROM studio_student_marks m
-                 WHERE m.studio_id = $1 AND m.student_id = $2
-              ) AS marked_by_owner
-         FROM students
-        WHERE id = $2`,
-      [studioId, studentId],
-    );
-    const row = rows[0];
-    if (!row) throw new HttpError(404, 'Student not found.');
-    if (row.selected_by_student !== true && row.marked_by_owner !== true) {
-      throw new HttpError(400, 'That person is not a student of this studio.');
-    }
-    await query(
-      'DELETE FROM studio_student_marks WHERE studio_id = $1 AND student_id = $2',
-      [studioId, studentId],
-    );
-    if (row.selected_by_student === true) {
-      await query(
-        'UPDATE students SET home_studio_id = NULL WHERE id = $1 AND home_studio_id = $2',
-        [studentId, studioId],
-      );
-    }
-    res.json({ studentId, active: false });
   }),
 );
 

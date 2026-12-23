@@ -26,12 +26,12 @@ export default function Profile() {
   const studentQuery = useQuery({
     queryKey: ['student-profile'],
     queryFn: () => api('/students/me'),
-    enabled: isStudent || (isTeacher && user?.canBookAsStudent === true),
+    enabled: isStudent,
   });
   const studiosQuery = useQuery({
     queryKey: ['studios'],
     queryFn: () => api('/studios'),
-    enabled: isTeacher || isStudent,
+    enabled: isTeacher,
   });
   const myStudiosQuery = useQuery({
     queryKey: ['my-studios'],
@@ -58,7 +58,6 @@ export default function Profile() {
     defaultPrice: '74',
     defaultDurationMin: '45',
     studioId: '',
-    homeStudioId: '',
     showManagedLabel: false,
   });
   const [error, setError] = useState('');
@@ -67,7 +66,6 @@ export default function Profile() {
     if (isTeacher && teacherQuery.data?.teacher) {
       const t = teacherQuery.data.teacher;
       const studio = myStudiosQuery.data?.studios?.[0];
-      const attended = studentQuery.data?.student;
       setForm({
         fullName: t.fullName || '',
         phone: t.phone || '',
@@ -82,7 +80,6 @@ export default function Profile() {
         defaultPrice: String((t.defaultPriceCents || 7400) / 100),
         defaultDurationMin: String(t.defaultDurationMin || 45),
         studioId: studio ? String(studio.id) : '',
-        homeStudioId: attended?.homeStudioId ? String(attended.homeStudioId) : '',
         showManagedLabel: false,
       });
     } else if (isStudent && studentQuery.data?.student) {
@@ -99,7 +96,6 @@ export default function Profile() {
         children: withTrailingChild(
           names.map((name) => ({ name, color: colors[name] || DEFAULT_LESSON_COLOR })),
         ),
-        homeStudioId: s.homeStudioId ? String(s.homeStudioId) : '',
       }));
     } else if (isOwner && user) {
       setForm((f) => ({
@@ -155,12 +151,6 @@ export default function Profile() {
         if (!currentStudio || currentStudio.id !== studioId) {
           await api('/teachers/me/studios', { method: 'PUT', body: { studioId } });
         }
-        if (form.canBookAsStudent) {
-          await api('/students/me', {
-            method: 'PATCH',
-            body: { homeStudioId: form.homeStudioId ? Number(form.homeStudioId) : null },
-          });
-        }
       } else if (isOwner) {
         await api('/owner/me', {
           method: 'PATCH',
@@ -192,7 +182,6 @@ export default function Profile() {
                     .map((child) => [child.name.trim(), child.color || DEFAULT_LESSON_COLOR]),
                 )
               : {},
-            homeStudioId: form.homeStudioId ? Number(form.homeStudioId) : null,
           },
         });
       }
@@ -223,11 +212,9 @@ export default function Profile() {
   });
 
   const loading = isTeacher
-    ? teacherQuery.isLoading ||
-      myStudiosQuery.isLoading ||
-      (user?.canBookAsStudent === true && studentQuery.isLoading)
+    ? teacherQuery.isLoading || myStudiosQuery.isLoading
     : isStudent
-      ? studentQuery.isLoading || studiosQuery.isLoading
+      ? studentQuery.isLoading
       : isOwner
         ? ownerStudioQuery.isLoading
         : false;
@@ -303,12 +290,6 @@ export default function Profile() {
 
           {isStudent && (
             <>
-              <StudioAttendField
-                value={form.homeStudioId}
-                onChange={update('homeStudioId')}
-                studios={studiosQuery.data?.studios || []}
-                label="Studio you attend (Optional)"
-              />
               <div className={`recurring-toggle${form.receiveEmails ? ' active' : ''}`}>
                 <div
                   className="recurring-toggle-row"
@@ -458,15 +439,6 @@ export default function Profile() {
                   />
                 </div>
               </div>
-              {form.canBookAsStudent && (
-                <StudioAttendField
-                  value={form.homeStudioId}
-                  onChange={update('homeStudioId')}
-                  studios={studiosQuery.data?.studios || []}
-                  label="Studio you attend as a student"
-                  help="Optional. Lessons you book at this studio use its reduced floor fee."
-                />
-              )}
               <div className={`recurring-toggle${form.receiveEmails ? ' active' : ''}`}>
                 <div
                   className="recurring-toggle-row"
@@ -560,27 +532,6 @@ export default function Profile() {
         {(isStudent || (isTeacher && user.canBookAsStudent)) && <PartnersPanel />}
         </div>
       )}
-    </div>
-  );
-}
-
-function StudioAttendField({ value, onChange, studios, label, help }) {
-  return (
-    <div className="field">
-      <label>{label}</label>
-      {help && (
-        <p className="muted" style={{ fontSize: '12px', marginBottom: '6px' }}>
-          {help}
-        </p>
-      )}
-      <select value={value} onChange={onChange}>
-        <option value="">None</option>
-        {studios.map((s) => (
-          <option key={s.id} value={s.id}>
-            {s.name}
-          </option>
-        ))}
-      </select>
     </div>
   );
 }

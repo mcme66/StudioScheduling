@@ -73,16 +73,271 @@ function BalancesCard({ showManagedLabel }) {
   );
 }
 
-export default function FeesTab({ studio, teachers }) {
+function ratesText(percent, flatCents) {
+  return `higher of ${Number(percent) || 0}% or ${fmtPrice(flatCents || 0)}`;
+}
+
+function invalidateFeeQueries(queryClient) {
+  queryClient.invalidateQueries({ queryKey: ['owner-studio'] });
+  queryClient.invalidateQueries({ queryKey: ['owner-floor-fees'] });
+  queryClient.invalidateQueries({ queryKey: ['owner-dashboard'] });
+}
+
+function CoachRateRow({ coach, studio, showManagedLabel }) {
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const hasOwn = coach.floorFeePercent != null || coach.floorFeeFlatCents != null;
+  const initial = {
+    percent: coach.floorFeePercent == null ? '' : String(coach.floorFeePercent),
+    flat: coach.floorFeeFlatCents == null ? '' : dollars(coach.floorFeeFlatCents),
+  };
+  const [form, setForm] = useState(initial);
+  useEffect(() => {
+    setForm(initial);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [coach.floorFeePercent, coach.floorFeeFlatCents]);
+
+  const dirty = form.percent !== initial.percent || form.flat !== initial.flat;
+
+  const save = useMutation({
+    mutationFn: (body) =>
+      api(`/owner/teachers/${coach.id}/floor-fee-rates`, { method: 'PATCH', body }),
+    onSuccess: (_data, body) => {
+      const cleared = body.floorFeePercent == null && body.floorFeeFlatCents == null;
+      toast(cleared ? `${coach.fullName} now uses the master rates.` : `${coach.fullName}'s rates saved.`);
+      invalidateFeeQueries(queryClient);
+    },
+    onError: (err) => toast(err.message),
+  });
+
+  const submit = () => {
+    const percent = form.percent.trim();
+    const flat = form.flat.trim();
+    save.mutate({
+      floorFeePercent: percent === '' ? null : Number(percent),
+      floorFeeFlatCents: flat === '' ? null : Math.round(Number(flat) * 100),
+    });
+  };
+
+  let status;
+  if (coach.floorFeeExempt) status = 'Floor fee exempt — no fee is charged';
+  else if (hasOwn) status = `Own rates: ${ratesText(coach.floorFeePercent, coach.floorFeeFlatCents)}`;
+  else status = 'Using master rates';
+
+  return (
+    <form
+      className="coach-rate-row"
+      onSubmit={(e) => {
+        e.preventDefault();
+        submit();
+      }}
+    >
+      <div className="coach-rate-name">
+        <div>
+          {coach.fullName}
+          <ManagedLabel show={showManagedLabel && coach.ownerManaged} />
+          {!coach.isActive && <span className="contact"> Inactive</span>}
+        </div>
+        <div className={`contact${hasOwn && !coach.floorFeeExempt ? ' coach-rate-own' : ''}`}>{status}</div>
+      </div>
+      <input
+        type="number"
+        min="0"
+        max="100"
+        step="0.01"
+        aria-label={`${coach.fullName} percent of lesson`}
+        placeholder={`${Number(studio.floorFeePercent) || 0}%`}
+        value={form.percent}
+        onChange={(e) => setForm((f) => ({ ...f, percent: e.target.value }))}
+      />
+      <input
+        type="number"
+        min="0"
+        step="0.01"
+        aria-label={`${coach.fullName} flat fee in dollars`}
+        placeholder={`$${dollars(studio.floorFeeFlatCents)}`}
+        value={form.flat}
+        onChange={(e) => setForm((f) => ({ ...f, flat: e.target.value }))}
+      />
+      <div className="coach-rate-actions">
+        <button type="submit" className="btn btn-primary btn-sm" disabled={!dirty || save.isPending}>
+          Save
+        </button>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          disabled={!hasOwn || save.isPending}
+          title="Clear this coach's rates and use the master rates"
+          onClick={() => save.mutate({ floorFeePercent: null, floorFeeFlatCents: null })}
+        >
+          Use master
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function RatesCard({ studio, teachers }) {
   const toast = useToast();
   const queryClient = useQueryClient();
   const [form, setForm] = useState({
     floorFeePercent: '0',
     floorFeeFlat: '0',
-    floorFeeStudioStudentPercent: '0',
-    floorFeeStudioStudent: '0',
+    lateFeePercent: '0',
+    lateFeeAfterHours: '24',
   });
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    setForm({
+      floorFeePercent: String(studio.floorFeePercent ?? 0),
+      floorFeeFlat: dollars(studio.floorFeeFlatCents),
+      lateFeePercent: String(studio.lateFeePercent ?? 0),
+      lateFeeAfterHours: String(studio.lateFeeAfterHours ?? 24),
+    });
+  }, [studio]);
+
+  const save = useMutation({
+    mutationFn: () => {
+      const hours = Number(form.lateFeeAfterHours);
+      if (!Number.isInteger(hours) || hours < 1) {
+        throw new Error('Late fees need a whole number of hours, 1 or more.');
+      }
+      return api('/owner/studio', {
+        method: 'PATCH',
+        body: {
+          floorFeePercent: Number(form.floorFeePercent || 0),
+          floorFeeFlatCents: Math.round(Number(form.floorFeeFlat || 0) * 100),
+          lateFeePercent: Number(form.lateFeePercent || 0),
+          lateFeeAfterHours: hours,
+        },
+      });
+    },
+    onSuccess: () => {
+      toast('Master rates and late fees saved.');
+      setError('');
+      invalidateFeeQueries(queryClient);
+    },
+    onError: (err) => setError(err.message),
+  });
+
+  const coaches = [...teachers].sort((a, b) => a.fullName.localeCompare(b.fullName));
+  const ownCount = coaches.filter((c) => c.floorFeePercent != null || c.floorFeeFlatCents != null).length;
+
+  return (
+    <div className="card" style={{ gridColumn: '1 / -1' }}>
+      <div className="section-title">Rates</div>
+      <p className="muted" style={{ fontSize: '13px', marginBottom: '0.85rem' }}>
+        Each lesson is charged the higher of a percent of the coach&apos;s price and a flat fee. A
+        coach with their own rates uses those; leave both blank to use the master rates. New rates
+        apply to lessons completed from now on.
+      </p>
+
+      <form
+        className="master-rates"
+        onSubmit={(e) => {
+          e.preventDefault();
+          save.mutate();
+        }}
+      >
+        <div className="section-title" style={{ fontSize: '13px' }}>Master rates</div>
+        <div className="row" style={{ gap: '0.75rem', alignItems: 'flex-end' }}>
+          <div className="field" style={{ flex: 1, marginBottom: 0 }}>
+            <label htmlFor="owner-floor-percent">Percent of lesson (%)</label>
+            <input
+              id="owner-floor-percent"
+              type="number"
+              min="0"
+              max="100"
+              step="0.01"
+              value={form.floorFeePercent}
+              onChange={(e) => setForm((f) => ({ ...f, floorFeePercent: e.target.value }))}
+            />
+          </div>
+          <div className="field" style={{ flex: 1, marginBottom: 0 }}>
+            <label htmlFor="owner-floor-flat">Flat fee ($)</label>
+            <input
+              id="owner-floor-flat"
+              type="number"
+              min="0"
+              step="0.01"
+              value={form.floorFeeFlat}
+              onChange={(e) => setForm((f) => ({ ...f, floorFeeFlat: e.target.value }))}
+            />
+          </div>
+        </div>
+
+        <div className="late-fee-section">
+          <div className="section-title" style={{ fontSize: '13px' }}>Late fees</div>
+          <p className="muted" style={{ fontSize: '12px', margin: '0 0 0.6rem' }}>
+            If a student hasn&apos;t paid (or tapped I paid) this long after their lesson is
+            charged, this percent of what they owe is added. Only for studio-managed coaches;
+            the fee goes to the studio and coaches never see it. Set 0% to turn late fees off.
+          </p>
+          <div className="row" style={{ gap: '0.75rem', alignItems: 'flex-end' }}>
+            <div className="field" style={{ flex: 1, marginBottom: 0 }}>
+              <label htmlFor="owner-late-percent">Late fee (% of amount owed)</label>
+              <input
+                id="owner-late-percent"
+                type="number"
+                min="0"
+                max="100"
+                step="0.01"
+                value={form.lateFeePercent}
+                onChange={(e) => setForm((f) => ({ ...f, lateFeePercent: e.target.value }))}
+              />
+            </div>
+            <div className="field" style={{ flex: 1, marginBottom: 0 }}>
+              <label htmlFor="owner-late-hours">Applies after (hours)</label>
+              <input
+                id="owner-late-hours"
+                type="number"
+                min="1"
+                max="8760"
+                step="1"
+                value={form.lateFeeAfterHours}
+                onChange={(e) => setForm((f) => ({ ...f, lateFeeAfterHours: e.target.value }))}
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="master-rates-actions">
+          <button type="submit" className="btn btn-primary" disabled={save.isPending}>
+            {save.isPending ? 'Saving…' : 'Save'}
+          </button>
+        </div>
+        {error && <p className="error-text">{error}</p>}
+      </form>
+
+      <div className="section-title" style={{ fontSize: '13px', marginTop: '1.1rem' }}>
+        Coach rates
+        <span className="muted" style={{ fontWeight: 400, marginLeft: '0.4rem' }}>
+          {ownCount} of {coaches.length} with their own rates
+        </span>
+      </div>
+      <div className="coach-rate-head">
+        <span>Coach</span>
+        <span>Percent (%)</span>
+        <span>Flat fee ($)</span>
+        <span />
+      </div>
+      {coaches.length === 0 && (
+        <p className="muted" style={{ fontSize: '14px' }}>No coaches at this studio yet.</p>
+      )}
+      {coaches.map((coach) => (
+        <CoachRateRow
+          key={coach.id}
+          coach={coach}
+          studio={studio}
+          showManagedLabel={studio.showManagedLabel === true}
+        />
+      ))}
+    </div>
+  );
+}
+
+export default function FeesTab({ studio, teachers }) {
   const [rangeMode, setRangeMode] = useState('month');
   const [rangeAnchor, setRangeAnchor] = useState(() => initialAnchor('month'));
   const coachRange = useMemo(() => rangeBounds(rangeMode, rangeAnchor), [rangeMode, rangeAnchor]);
@@ -90,42 +345,12 @@ export default function FeesTab({ studio, teachers }) {
   const currentAnchor = isWeek ? thisWeekAnchor() : thisMonthAnchor();
   const previousAnchor = isWeek ? lastWeekAnchor() : lastMonthAnchor();
 
-  useEffect(() => {
-    setForm({
-      floorFeePercent: String(studio.floorFeePercent ?? 0),
-      floorFeeFlat: dollars(studio.floorFeeFlatCents),
-      floorFeeStudioStudentPercent: String(studio.studioStudentFloorFeePercent ?? 0),
-      floorFeeStudioStudent: dollars(studio.studioStudentFloorFeeCents),
-    });
-  }, [studio]);
-
   const floorFeesQuery = useQuery({
     queryKey: ['owner-floor-fees', coachRange.from, coachRange.to],
     queryFn: () =>
       api(
         `/owner/floor-fees?from=${encodeURIComponent(coachRange.from)}&to=${encodeURIComponent(coachRange.to)}`,
       ),
-  });
-
-  const save = useMutation({
-    mutationFn: () =>
-      api('/owner/studio', {
-        method: 'PATCH',
-        body: {
-          floorFeePercent: Number(form.floorFeePercent || 0),
-          floorFeeFlatCents: Math.round(Number(form.floorFeeFlat || 0) * 100),
-          studioStudentFloorFeePercent: Number(form.floorFeeStudioStudentPercent || 0),
-          studioStudentFloorFeeCents: Math.round(Number(form.floorFeeStudioStudent || 0) * 100),
-        },
-      }),
-    onSuccess: () => {
-      toast('Floor fees saved.');
-      setError('');
-      queryClient.invalidateQueries({ queryKey: ['owner-studio'] });
-      queryClient.invalidateQueries({ queryKey: ['owner-floor-fees'] });
-      queryClient.invalidateQueries({ queryKey: ['owner-dashboard'] });
-    },
-    onError: (err) => setError(err.message),
   });
 
   const rangePresets = [
@@ -145,84 +370,14 @@ export default function FeesTab({ studio, teachers }) {
 
   return (
     <div className="owner-grid cols-2">
-      <form
-        className="card"
-        onSubmit={(e) => {
-          e.preventDefault();
-          save.mutate();
-        }}
-      >
-        <div className="section-title">Rates</div>
-        <p className="muted" style={{ fontSize: '13px', marginBottom: '0.85rem' }}>
-          Each lesson is charged the higher of a percent of the coach&apos;s price and a flat fee.
-          Guest lessons and studio students each have their own pair.
-        </p>
-        <div className="section-title" style={{ fontSize: '13px' }}>Guest lessons</div>
-        <div className="row" style={{ gap: '0.75rem' }}>
-          <div className="field" style={{ flex: 1 }}>
-            <label htmlFor="owner-floor-percent">Percent of lesson (%)</label>
-            <input
-              id="owner-floor-percent"
-              type="number"
-              min="0"
-              max="100"
-              step="0.01"
-              value={form.floorFeePercent}
-              onChange={(e) => setForm((f) => ({ ...f, floorFeePercent: e.target.value }))}
-            />
-          </div>
-          <div className="field" style={{ flex: 1 }}>
-            <label htmlFor="owner-floor-flat">Flat fee ($)</label>
-            <input
-              id="owner-floor-flat"
-              type="number"
-              min="0"
-              step="0.01"
-              value={form.floorFeeFlat}
-              onChange={(e) => setForm((f) => ({ ...f, floorFeeFlat: e.target.value }))}
-            />
-          </div>
-        </div>
-        <div className="section-title" style={{ fontSize: '13px' }}>Studio students</div>
-        <div className="row" style={{ gap: '0.75rem' }}>
-          <div className="field" style={{ flex: 1 }}>
-            <label htmlFor="owner-floor-studio-student-percent">Percent of lesson (%)</label>
-            <input
-              id="owner-floor-studio-student-percent"
-              type="number"
-              min="0"
-              max="100"
-              step="0.01"
-              value={form.floorFeeStudioStudentPercent}
-              onChange={(e) => setForm((f) => ({ ...f, floorFeeStudioStudentPercent: e.target.value }))}
-            />
-          </div>
-          <div className="field" style={{ flex: 1 }}>
-            <label htmlFor="owner-floor-studio-student">Flat fee ($)</label>
-            <input
-              id="owner-floor-studio-student"
-              type="number"
-              min="0"
-              step="0.01"
-              value={form.floorFeeStudioStudent}
-              onChange={(e) => setForm((f) => ({ ...f, floorFeeStudioStudent: e.target.value }))}
-            />
-          </div>
-        </div>
-        {error && <p className="error-text">{error}</p>}
-        <button type="submit" className="btn btn-primary" disabled={save.isPending}>
-          {save.isPending ? 'Saving…' : 'Save rates'}
-        </button>
-      </form>
+      <RatesCard studio={studio} teachers={teachers} />
 
       <div className="card">
         <div className="section-title">Floor fees</div>
         <p className="muted" style={{ fontSize: '13px', marginBottom: '0.9rem' }}>
           Lessons coaches marked complete, using the fee from when they were marked, plus past
-          lessons for coaches who don&apos;t track payments. No-charge lessons aren&apos;t counted.
-          Guest lessons use the higher of {Number(studio.floorFeePercent)}% or {fmtPrice(studio.floorFeeFlatCents)}.
-          Studio students use the higher of {Number(studio.studioStudentFloorFeePercent ?? 0)}% or{' '}
-          {fmtPrice(studio.studioStudentFloorFeeCents ?? 0)}.
+          lessons for coaches who don&apos;t track payments (priced at that coach&apos;s current
+          rates). No-charge lessons aren&apos;t counted.
         </p>
         <RangePicker
           mode={rangeMode}
@@ -260,6 +415,7 @@ export default function FeesTab({ studio, teachers }) {
                       />
                       {!c.isActive && <span className="contact"> Inactive</span>}
                       {c.floorFeeExempt && <span className="contact"> Exempt</span>}
+                      {!c.floorFeeExempt && c.ownRates && <span className="contact"> Own rates</span>}
                     </td>
                     <td className="num">{c.lessonCount}</td>
                     <td className="num">{fmtPrice(c.floorFeeCents)}</td>

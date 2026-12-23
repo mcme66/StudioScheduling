@@ -1,6 +1,6 @@
 import { query } from '../db.js';
 import { env } from '../env.js';
-import { addDays, addWeeks, dateForWeekday, getMonday, todayISO } from './week.js';
+import { addWeeks, dateForWeekday, getMonday } from './week.js';
 
 const fmtDate = (d) => (d instanceof Date ? d.toISOString().slice(0, 10) : d);
 const fmtTime = (t) => (typeof t === 'string' ? t.slice(0, 5) : t);
@@ -41,9 +41,11 @@ export async function listTaughtLessons({
             payment_partner_id, payment_partner_name, kind
        FROM (
          SELECT s.teacher_id, s.id AS slot_id, b.id AS booking_id, NULL::int AS recurring_assignment_id,
-                d.lesson_date, s.start_time, s.duration_min, s.price_cents,
+                d.lesson_date, s.start_time, s.duration_min,
+                slot_price_on(s.id, d.lesson_date, s.price_cents) AS price_cents,
                 st.id AS student_id, st.full_name AS student_name, b.child_name,
-                pp.id AS payment_partner_id, pp.full_name AS payment_partner_name,
+                pp.id AS payment_partner_id,
+                COALESCE(pp.full_name, b.payment_partner_name) AS payment_partner_name,
                 'one-off'::text AS kind
            FROM days d
            JOIN bookings b ON b.lesson_date = d.lesson_date
@@ -79,15 +81,20 @@ export async function listTaughtLessons({
             )
          UNION ALL
          SELECT s.teacher_id, s.id AS slot_id, NULL::int AS booking_id, ra.id AS recurring_assignment_id,
-                d.lesson_date, s.start_time, s.duration_min, s.price_cents,
+                d.lesson_date, s.start_time, s.duration_min,
+                slot_price_on(s.id, d.lesson_date, s.price_cents) AS price_cents,
                 st.id AS student_id, st.full_name AS student_name, ra.child_name,
-                pp.id AS payment_partner_id, pp.full_name AS payment_partner_name,
+                pp.id AS payment_partner_id,
+                COALESCE(pp.full_name, CASE WHEN wp.has_override THEN wp.partner_name END)
+                  AS payment_partner_name,
                 'weekly'::text AS kind
            FROM days d
            JOIN slots s ON s.weekday = EXTRACT(DOW FROM d.lesson_date)::smallint
            JOIN recurring_assignments ra ON ra.slot_id = s.id
            JOIN students st ON st.id = ra.student_id
-           LEFT JOIN students pp ON pp.id = ra.payment_partner_id
+           LEFT JOIN LATERAL weekly_partner_on(ra.id, d.lesson_date) wp ON true
+           LEFT JOIN students pp
+             ON pp.id = CASE WHEN wp.has_override THEN wp.partner_student_id ELSE ra.payment_partner_id END
           WHERE ($1::int IS NULL OR s.teacher_id = $1)
             AND ($6::int IS NULL OR st.id = $6)
             AND EXISTS (
@@ -163,33 +170,4 @@ export function weeksOverlappingRange(from, to) {
     monday = addWeeks(monday, 1);
   }
   return weeks;
-}
-
-/** How far back the owner’s recent-student card looks, in days. */
-const RECENT_STUDENT_LOOKBACK_DAYS = 180;
-
-/** Upcoming bookable horizon: Sunday of the week 4 weeks ahead. */
-export function recentStudentRange() {
-  const today = todayISO();
-  const from = addDays(today, -RECENT_STUDENT_LOOKBACK_DAYS);
-  const to = dateForWeekday(addWeeks(getMonday(today), 4), 0);
-  return { from, to };
-}
-
-/** Students who attend this studio: they selected it, or the owner marked them. */
-export async function loadStudioStudentIdSet(studioId) {
-  const { rows } = await query(
-    `SELECT id FROM students WHERE home_studio_id = $1
-     UNION
-     SELECT student_id FROM studio_student_marks WHERE studio_id = $1`,
-    [studioId],
-  );
-  return new Set(rows.map((r) => Number(r.id)));
-}
-
-/** True when this student has a taught lesson at the studio in the recent window. */
-export async function studentHasLessonAtStudio(studioId, studentId) {
-  const { from, to } = recentStudentRange();
-  const lessons = await listTaughtLessons({ studioId, studentId, from, to });
-  return lessons.length > 0;
 }

@@ -24,7 +24,12 @@ function ChargeRow({ charge, onPay, onUndo, busy }) {
         <div className="contact">{detail.join(' · ')}</div>
       </div>
       <div className="pay-actions">
-        <span className="pay-amount">{fmtPrice(charge.amountCents)}</span>
+        <span className="pay-amount">
+          {fmtPrice(charge.amountCents)}
+          {charge.lateFeeCents > 0 && (
+            <span className="pay-late-fee">Includes {fmtPrice(charge.lateFeeCents)} late fee</span>
+          )}
+        </span>
         {charge.status === 'due' && (
           <button type="button" className="btn btn-primary btn-sm" disabled={busy} onClick={onPay}>
             I paid

@@ -2,7 +2,6 @@ import { useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { api } from '../api/client.js';
 import DashboardTab from '../components/owner/DashboardTab.jsx';
-import StudentsTab from '../components/owner/StudentsTab.jsx';
 import CoachesTab from '../components/owner/CoachesTab.jsx';
 import ScheduleTab from '../components/owner/ScheduleTab.jsx';
 import FeesTab from '../components/owner/FeesTab.jsx';
@@ -10,7 +9,6 @@ import StudioTab from '../components/owner/StudioTab.jsx';
 
 const TABS = [
   { id: 'dashboard', label: 'Dashboard' },
-  { id: 'students', label: 'Students' },
   { id: 'coaches', label: 'Coaches' },
   { id: 'schedule', label: 'Schedule' },
   { id: 'fees', label: 'Floor fees' },
@@ -18,11 +16,10 @@ const TABS = [
 ];
 
 const SUBTITLES = {
-  dashboard: 'Lessons, floor fees, and who is training here.',
-  students: 'Mark lesson takers as studio students, and deactivate people who no longer train here.',
+  dashboard: 'Lessons, floor fees, and your managed coaches.',
   coaches: 'Lessons and floor fees for each coach, through today.',
   schedule: 'Rooms and the weekly class timetable on the public studio page.',
-  fees: 'Guest and studio-student rates, and the fees you expect to collect.',
+  fees: 'Master and per-coach rates, and the fees you expect to collect.',
   studio: 'The name and description students see when they browse studios.',
 };
 
@@ -61,7 +58,6 @@ export default function OwnerDashboard() {
       {studioQuery.isError && <p className="error-text">{studioQuery.error.message}</p>}
 
       {data && tab === 'dashboard' && <DashboardTab />}
-      {data && tab === 'students' && <StudentsTab />}
       {data && tab === 'coaches' && <CoachesTab />}
       {data && tab === 'schedule' && <ScheduleTab data={data} />}
       {data && tab === 'fees' && <FeesTab studio={data.studio} teachers={data.teachers} />}

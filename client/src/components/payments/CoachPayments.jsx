@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../api/client.js';
 import { useToast } from '../Toast.jsx';
 import Modal, { ModalOption } from '../Modal.jsx';
+import LessonPartnerDialog from '../owner/LessonPartnerDialog.jsx';
 import { fmtDate, fmtPrice, fmtTimeRange } from '../../lib/format.js';
 
 export const METHOD_LABEL = { cash: 'Cash', venmo: 'Venmo', card: 'Card' };
@@ -189,6 +190,7 @@ export default function CoachPayments({ ownerTeacher = null }) {
   const [filter, setFilter] = useState('open');
   const [payTarget, setPayTarget] = useState(null);
   const [completeTarget, setCompleteTarget] = useState(null);
+  const [partnerTarget, setPartnerTarget] = useState(null);
   const paymentsQuery = useCoachPayments(ownerTeacher);
   const withTeacher = (path) => (ownerTeacher ? `${path}?teacherId=${ownerTeacher.id}` : path);
 
@@ -201,8 +203,6 @@ export default function CoachPayments({ ownerTeacher = null }) {
       'owner-floor-fees',
       'owner-coaches',
       'owner-coach-lessons',
-      'owner-recent-students',
-      'owner-studio-students',
     ]) {
       queryClient.invalidateQueries({ queryKey: [key] });
     }
@@ -221,6 +221,15 @@ export default function CoachPayments({ ownerTeacher = null }) {
     item.bookingId
       ? { bookingId: item.bookingId }
       : { recurringAssignmentId: item.recurringAssignmentId, date: item.lessonDate };
+  const openPartner = (item) =>
+    setPartnerTarget({
+      ref: lessonRef(item),
+      name: lessonName(item),
+      bookerId: item.studentId,
+      currentPartnerName: item.paymentPartnerName || null,
+      subtitle: `${lessonName(item)} · ${fmtDate(item.lessonDate, { weekday: 'short', month: 'short', day: 'numeric' })} · ${fmtTimeRange(item.startTime, item.durationMin)}`,
+      canForward: false,
+    });
 
   const complete = useAction(
     ({ item, priceCents, noShow }) =>
@@ -262,13 +271,19 @@ export default function CoachPayments({ ownerTeacher = null }) {
     'Moved back to Due. The student was notified.',
   );
 
+  const waiveLateFee = useAction(
+    ({ id }) => api(withTeacher(`/payments/coach/charges/${id}/waive-late-fee`), { method: 'POST' }),
+    ({ lateFeeCents }) => `Late fee of ${fmtPrice(lateFeeCents)} waived. The student was notified.`,
+  );
+
   const busy =
     complete.isPending ||
     skip.isPending ||
     undoCompletion.isPending ||
     markPaid.isPending ||
     markUnpaid.isPending ||
-    notFound.isPending;
+    notFound.isPending ||
+    waiveLateFee.isPending;
 
   if (paymentsQuery.isLoading) return <div className="loading">Loading payments…</div>;
   if (paymentsQuery.isError) return <p className="error-text">{paymentsQuery.error.message}</p>;
@@ -356,6 +371,16 @@ export default function CoachPayments({ ownerTeacher = null }) {
                   >
                     No charge
                   </button>
+                  {ownerTeacher && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={busy}
+                      onClick={() => openPartner(item)}
+                    >
+                      Partner…
+                    </button>
+                  )}
                 </div>
               </div>
             ))
@@ -410,12 +435,56 @@ export default function CoachPayments({ ownerTeacher = null }) {
                       {c.status === 'skipped' ? 'Undo no charge' : 'Undo complete'}
                     </button>
                   )}
+                  {ownerTeacher && c.canChangePartner && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ marginTop: '0.35rem', marginLeft: c.canUndo ? '0.4rem' : 0 }}
+                      disabled={busy}
+                      onClick={() => openPartner(c)}
+                    >
+                      Partner…
+                    </button>
+                  )}
                 </div>
                 <div>
                   {c.charges.map((ch) => (
                     <div className="pay-charge-line" key={ch.id}>
                       {c.charges.length > 1 && <span className="muted">{ch.studentName}</span>}
-                      <span className="pay-amount">{fmtPrice(ch.amountCents)}</span>
+                      <span className="pay-amount">
+                        {fmtPrice(ch.amountCents)}
+                        {ch.lateFeeCents > 0 && (
+                          <span className="pay-late-fee">
+                            + {fmtPrice(ch.lateFeeCents)} late fee
+                            <button
+                              type="button"
+                              className="pay-late-fee-waive"
+                              disabled={busy}
+                              title="Remove this late fee"
+                              onClick={() => {
+                                const paidNote =
+                                  ch.status === 'paid'
+                                    ? ' The student already paid it, so refund them if needed.'
+                                    : '';
+                                if (
+                                  window.confirm(
+                                    `Waive the ${fmtPrice(ch.lateFeeCents)} late fee for ${ch.studentName}?${paidNote}`,
+                                  )
+                                ) {
+                                  waiveLateFee.mutate({ id: ch.id, lateFeeCents: ch.lateFeeCents });
+                                }
+                              }}
+                            >
+                              Waive
+                            </button>
+                          </span>
+                        )}
+                        {!ch.lateFeeCents && ch.lateFeeWaivedCents > 0 && (
+                          <span className="pay-late-fee waived">
+                            {fmtPrice(ch.lateFeeWaivedCents)} late fee waived
+                          </span>
+                        )}
+                      </span>
                       {c.noShow && ch.status !== 'paid' && (
                         <span className="pill pill-warn">No show</span>
                       )}
@@ -478,7 +547,7 @@ export default function CoachPayments({ ownerTeacher = null }) {
 
       {payTarget && (
         <Modal
-          title={`Mark ${fmtPrice(payTarget.charge.amountCents)} paid`}
+          title={`Mark ${fmtPrice(payTarget.charge.amountCents + (payTarget.charge.lateFeeCents || 0))} paid`}
           subtitle={`${payTarget.charge.studentName} · ${fmtDate(payTarget.lesson.lessonDate)}`}
           onClose={() => setPayTarget(null)}
         >
@@ -512,6 +581,14 @@ export default function CoachPayments({ ownerTeacher = null }) {
               { onSuccess: () => setCompleteTarget(null) },
             );
           }}
+        />
+      )}
+
+      {partnerTarget && (
+        <LessonPartnerDialog
+          teacherId={ownerTeacher.id}
+          lesson={partnerTarget}
+          onClose={() => setPartnerTarget(null)}
         />
       )}
     </>

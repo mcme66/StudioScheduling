@@ -20,6 +20,7 @@ import { getTeacherStudios, teacherListedAtStudio } from '../utils/teacherStudio
 import { sanitizeRichText } from '../utils/sanitizeHtml.js';
 import { ensureLinkedStudentForTeacher, tryResolveBookerStudentId } from '../utils/booker.js';
 import { partnerLinksFor, partnerCoversLesson } from '../utils/partners.js';
+import { applyDefaultPriceToLessons } from '../utils/lessonPrice.js';
 import { notifyOwnerCoachJoined } from '../services/notifications.js';
 
 export const teachersRouter = Router();
@@ -196,6 +197,9 @@ teachersRouter.patch(
       values,
     );
     const teacher = rows[0];
+    if (data.defaultPriceCents !== undefined) {
+      await applyDefaultPriceToLessons(teacher.id, data.defaultPriceCents);
+    }
     if (teacher.can_book_as_student) {
       await ensureLinkedStudentForTeacher(teacher.id);
     } else if (
@@ -234,8 +238,10 @@ teachersRouter.get(
 
     const { rows: bookings } = await query(
       `SELECT b.id, b.lesson_date, b.created_at, b.status, b.cancelled_by, b.slot_id, b.child_name,
-              b.payment_partner_id, pp.full_name AS payment_partner_name,
-              s.weekday, s.start_time, s.duration_min, s.price_cents,
+              b.student_id, b.payment_partner_id,
+              COALESCE(pp.full_name, b.payment_partner_name) AS payment_partner_name,
+              s.weekday, s.start_time, s.duration_min,
+              slot_price_on(s.id, b.lesson_date, s.price_cents) AS price_cents,
               st.full_name AS student_name, st.email AS student_email, st.phone AS student_phone
          FROM bookings b
          JOIN slots s ON s.id = b.slot_id
@@ -276,18 +282,29 @@ teachersRouter.get(
       }));
     }
 
+    // Partner in effect for this week's lesson (or the next one when no week is given).
     const { rows: recurring } = await query(
-      `SELECT ra.id, ra.child_name, ra.payment_partner_id, ra.starts_on, pp.full_name AS payment_partner_name,
+      `SELECT ra.id, ra.student_id, ra.child_name, ra.starts_on,
+              COALESCE(pp.full_name, CASE WHEN wp.has_override THEN wp.partner_name END)
+                AS payment_partner_name,
               s.id AS slot_id, s.weekday, s.start_time, s.duration_min,
               s.series_start_date, s.series_end_date,
               st.full_name AS student_name, st.email AS student_email, st.phone AS student_phone
          FROM recurring_assignments ra
          JOIN slots s ON s.id = ra.slot_id
          JOIN students st ON st.id = ra.student_id
-         LEFT JOIN students pp ON pp.id = ra.payment_partner_id
+         LEFT JOIN LATERAL weekly_partner_on(
+           ra.id,
+           CASE WHEN $2::date IS NULL
+             THEN CURRENT_DATE + ((s.weekday - EXTRACT(DOW FROM CURRENT_DATE)::int + 7) % 7)
+             ELSE $2::date + ((s.weekday + 6) % 7)
+           END
+         ) wp ON true
+         LEFT JOIN students pp
+           ON pp.id = CASE WHEN wp.has_override THEN wp.partner_student_id ELSE ra.payment_partner_id END
         WHERE s.teacher_id = $1 AND ra.status = 'approved'
         ORDER BY s.weekday, s.start_time`,
-      [teacherId],
+      [teacherId, weekRange?.monday ?? null],
     );
 
     const { rows: teacherRows } = await query(
@@ -318,6 +335,7 @@ teachersRouter.get(
         cancelledBy: b.cancelled_by || null,
         canUndo: b.status === 'cancelled' && (b.cancelled_by === 'student' || b.cancelled_by === 'teacher'),
         student: {
+          id: b.student_id,
           name: b.student_name,
           email: b.student_email,
           phone: b.student_phone,
@@ -341,8 +359,10 @@ teachersRouter.get(
           startTime: fmtTime(r.start_time),
           durationMin: r.duration_min,
           lessonDate,
+          seriesEndDate: seriesEnd,
           paymentPartner: r.payment_partner_name ? { name: r.payment_partner_name } : null,
           student: {
+            id: r.student_id,
             name: r.student_name,
             email: r.student_email,
             phone: r.student_phone,

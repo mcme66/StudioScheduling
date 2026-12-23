@@ -38,7 +38,6 @@ const profileSchema = z.object({
   childrenNames: z.array(z.string().max(120)).max(20).optional(),
   childrenColors: z.record(z.string(), z.string()).optional(),
   lessonColor: z.string().optional(),
-  homeStudioId: z.number().int().positive().nullable().optional(),
 });
 
 function isHexColor(value) {
@@ -109,26 +108,12 @@ function mapStudent(row) {
       row.child_colors,
     ),
     lessonColor: isHexColor(row.lesson_color) ? row.lesson_color.toLowerCase() : DEFAULT_LESSON_COLOR,
-    homeStudioId: row.home_studio_id || null,
-    homeStudioName: row.home_studio_name || null,
   };
 }
 
 async function loadStudent(studentId) {
-  const { rows } = await query(
-    `SELECT s.*, h.name AS home_studio_name
-       FROM students s
-       LEFT JOIN studios h ON h.id = s.home_studio_id
-      WHERE s.id = $1`,
-    [studentId],
-  );
+  const { rows } = await query('SELECT * FROM students WHERE id = $1', [studentId]);
   return rows[0] || null;
-}
-
-async function assertStudioExists(studioId) {
-  if (studioId == null) return;
-  const { rows } = await query('SELECT id FROM studios WHERE id = $1', [studioId]);
-  if (!rows[0]) throw new HttpError(400, 'That studio does not exist.');
 }
 
 studentsRouter.get(
@@ -149,20 +134,6 @@ studentsRouter.patch(
   asyncHandler(async (req, res) => {
     const data = profileSchema.parse(req.body);
 
-    if (req.user.role === 'teacher') {
-      if (data.homeStudioId === undefined) {
-        throw new HttpError(400, 'Nothing to update.');
-      }
-      const studentId = await resolveBookerStudentId(req.user);
-      await assertStudioExists(data.homeStudioId);
-      await query('UPDATE students SET home_studio_id = $1 WHERE id = $2', [
-        data.homeStudioId,
-        studentId,
-      ]);
-      const student = await loadStudent(studentId);
-      if (!student) throw new HttpError(401, 'Account no longer exists.');
-      return res.json({ student: mapStudent(student) });
-    }
     if (req.user.role !== 'student') {
       throw new HttpError(403, 'Only students can update this profile.');
     }
@@ -215,11 +186,6 @@ studentsRouter.patch(
       }
       fields.push(`lesson_color = $${idx++}`);
       values.push(data.lessonColor.toLowerCase());
-    }
-    if (data.homeStudioId !== undefined) {
-      await assertStudioExists(data.homeStudioId);
-      fields.push(`home_studio_id = $${idx++}`);
-      values.push(data.homeStudioId);
     }
     if (!fields.length) throw new HttpError(400, 'Nothing to update.');
     values.push(req.user.id);

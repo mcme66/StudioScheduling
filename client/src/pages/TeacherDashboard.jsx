@@ -7,6 +7,7 @@ import { useToast } from '../components/Toast.jsx';
 import SharePanel from '../components/SharePanel.jsx';
 import CoachPayments, { useCoachPayments } from '../components/payments/CoachPayments.jsx';
 import LessonDefaultsCard from '../components/owner/LessonDefaultsCard.jsx';
+import LessonPartnerDialog from '../components/owner/LessonPartnerDialog.jsx';
 import Modal, { ModalOption } from '../components/Modal.jsx';
 import AddToCalendar from '../components/AddToCalendar.jsx';
 import StudioRoomsSchedule from '../components/StudioRoomsSchedule.jsx';
@@ -117,6 +118,20 @@ function StudentLessonInfo({ student, paymentPartner }) {
   );
 }
 
+/** Student search results list each of a parent's children separately. */
+function searchMatchKey(match) {
+  return `${match.id}:${match.childName || ''}`;
+}
+
+function searchMatchDescription(match) {
+  return match.childName ? `Child of ${match.accountName} · ${match.email}` : match.email;
+}
+
+function defaultChildName(match) {
+  if (match.childName) return match.childName;
+  return match.isParent && match.childrenNames?.length === 1 ? match.childrenNames[0] : '';
+}
+
 function lessonPersonName(student) {
   return student.childName || student.name;
 }
@@ -158,6 +173,7 @@ function LessonRow({
   onAddToCalendar,
   onManage,
   onUndo,
+  onPartner = null,
   undoPending = false,
   past = false,
   upNext = false,
@@ -212,6 +228,11 @@ function LessonRow({
             Calendar
           </button>
           {requested && <span className="pill pill-warn">Cancellation requested</span>}
+          {onPartner && (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => onPartner(item)}>
+              Partner…
+            </button>
+          )}
           <button type="button" className="btn btn-ghost btn-sm" onClick={onManage}>
             {requestMode ? 'Request…' : 'Cancel…'}
           </button>
@@ -258,6 +279,23 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
   const weekStart = addWeeks(baseMonday, weekOffset);
   const [dialog, setDialog] = useState(null);
   const [calendarTarget, setCalendarTarget] = useState(null);
+  const [partnerTarget, setPartnerTarget] = useState(null);
+  const openPartner = ownerTeacher
+    ? (item) => {
+        const weekly = item.kind === 'recurring';
+        const seriesEnd = item.source.seriesEndDate;
+        setPartnerTarget({
+          ref: weekly
+            ? { recurringAssignmentId: item.source.id, date: item.date }
+            : { bookingId: item.source.id },
+          name: lessonPersonName(item.student),
+          bookerId: item.student.id,
+          currentPartnerName: item.paymentPartner?.name || null,
+          subtitle: `${lessonPersonName(item.student)} · ${fmtDate(item.date, { weekday: 'short', month: 'short', day: 'numeric' })} · ${fmtTimeRange(item.startTime, item.durationMin)}`,
+          canForward: weekly && (!seriesEnd || seriesEnd > item.date),
+        });
+      }
+    : null;
 
   const slotsQuery = useQuery({
     queryKey: ['slots', scope, weekStart],
@@ -446,22 +484,13 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
     onError: (err) => toast(err.message),
   });
 
-  const lookupStudent = useMutation({
-    mutationFn: (email) => api(withTeacher(`/invites/lookup?email=${encodeURIComponent(email)}`)),
-    onError: (err) => {
-      setDialog((d) =>
-        d?.type === 'scheduleStudent'
-          ? { ...d, error: err.message, student: null, childName: '' }
-          : d,
-      );
-    },
-  });
+  const isStudentSearchDialog = (d) => d?.type === 'recordPastLesson' || d?.type === 'scheduleStudent';
 
   const searchStudents = useMutation({
     mutationFn: (q) => api(withTeacher(`/invites/search?q=${encodeURIComponent(q)}`)),
     onSuccess: (data) => {
       setDialog((d) =>
-        d?.type === 'recordPastLesson'
+        isStudentSearchDialog(d)
           ? {
               ...d,
               matches: data.students || [],
@@ -471,9 +500,7 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
       );
     },
     onError: (err) => {
-      setDialog((d) =>
-        d?.type === 'recordPastLesson' ? { ...d, matches: [], error: err.message } : d,
-      );
+      setDialog((d) => (isStudentSearchDialog(d) ? { ...d, matches: [], error: err.message } : d));
     },
   });
 
@@ -491,10 +518,10 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
   });
 
   const scheduleInvite = useMutation({
-    mutationFn: ({ slotId, lessonDate, email, childName }) =>
+    mutationFn: ({ slotId, lessonDate, studentId, childName }) =>
       api(withTeacher('/invites'), {
         method: 'POST',
-        body: { slotId, lessonDate, email, childName: childName || null },
+        body: { slotId, lessonDate, studentId, childName: childName || null },
       }),
     onSuccess: () => {
       toast('Scheduled. They will see it on My Lessons.');
@@ -525,7 +552,6 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
     endSeries.isPending ||
     removeSlot.isPending ||
     scheduleInvite.isPending ||
-    lookupStudent.isPending ||
     searchStudents.isPending ||
     recordPastLesson.isPending ||
     cancelInvite.isPending;
@@ -728,6 +754,7 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
               }
               onAddToCalendar={setCalendarTarget}
               onUndo={(item) => undoCancellation.mutate(item)}
+              onPartner={openPartner}
               undoPending={undoCancellation.isPending}
             />
           )}
@@ -745,6 +772,7 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
               onManageRecurring={(r) => setDialog({ type: 'recurring', recurring: r })}
               onAddToCalendar={setCalendarTarget}
               onUndo={(item) => undoCancellation.mutate(item)}
+              onPartner={openPartner}
               undoPending={undoCancellation.isPending}
             />
           )}
@@ -874,7 +902,8 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
                   setDialog({
                     type: 'scheduleStudent',
                     slot,
-                    email: '',
+                    query: '',
+                    matches: [],
                     error: '',
                     student: null,
                     childName: '',
@@ -1143,15 +1172,15 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
                   </p>
                   {dialog.matches.map((s) => (
                     <ModalOption
-                      key={s.id}
+                      key={searchMatchKey(s)}
                       label={s.name}
-                      description={s.email}
+                      description={searchMatchDescription(s)}
                       disabled={dialogBusy}
                       onClick={() =>
                         setDialog((d) => ({
                           ...d,
-                          student: s,
-                          childName: s.isParent && s.childrenNames?.length === 1 ? s.childrenNames[0] : '',
+                          student: { ...s, name: s.accountName },
+                          childName: defaultChildName(s),
                           error: '',
                         }))
                       }
@@ -1232,92 +1261,91 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
             dialog.slot.startTime,
             dialog.slot.durationMin,
           )} · ${fmtDate(dialog.slot.lessonDate, { weekday: 'short', month: 'short', day: 'numeric' })}`}
-          onClose={() => setDialog(null)}
+          onClose={() => !dialogBusy && setDialog(null)}
         >
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const email = String(dialog.email || '').trim();
-              if (!email) {
-                setDialog((d) => ({ ...d, error: 'Enter a student email address.' }));
-                return;
-              }
-              if (!dialog.student) {
-                lookupStudent.mutate(email, {
-                  onSuccess: (data) => {
-                    const student = data.student;
-                    if (student.isParent) {
-                      const children = student.childrenNames || [];
-                      if (!children.length) {
-                        setDialog((d) =>
-                          d?.type === 'scheduleStudent'
-                            ? {
-                                ...d,
-                                student: null,
-                                childName: '',
-                                error: 'This parent has no children on their profile.',
-                              }
-                            : d,
-                        );
-                        return;
-                      }
-                      setDialog((d) =>
-                        d?.type === 'scheduleStudent'
-                          ? {
-                              ...d,
-                              student,
-                              childName: children.length === 1 ? children[0] : '',
-                              error: '',
-                            }
-                          : d,
-                      );
-                      return;
-                    }
-                    scheduleInvite.mutate({
-                      slotId: dialog.slot.id,
-                      lessonDate: dialog.slot.lessonDate,
-                      email,
-                    });
-                  },
-                });
-                return;
-              }
-              if (dialog.student.isParent && !String(dialog.childName || '').trim()) {
-                setDialog((d) => ({ ...d, error: 'Select which child this lesson is for.' }));
-                return;
-              }
-              scheduleInvite.mutate({
-                slotId: dialog.slot.id,
-                lessonDate: dialog.slot.lessonDate,
-                email,
-                childName: dialog.student.isParent ? dialog.childName : null,
-              });
-            }}
-          >
-            <div className="field">
-              <label htmlFor="schedule-student-email">Student email</label>
-              <input
-                id="schedule-student-email"
-                type="email"
-                autoComplete="off"
-                required
-                value={dialog.email}
-                onChange={(e) =>
-                  setDialog((d) => ({
-                    ...d,
-                    email: e.target.value,
-                    error: '',
-                    student: null,
-                    childName: '',
-                  }))
+          {!dialog.student ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const q = String(dialog.query || '').trim();
+                if (!q) {
+                  setDialog((d) => ({ ...d, error: 'Enter a name or email to search.' }));
+                  return;
                 }
-              />
-            </div>
-            {dialog.student?.isParent && (
-              <>
-                <p className="muted" style={{ margin: '0 0 0.6rem', fontSize: '13px' }}>
-                  {dialog.student.name} is a parent. Choose which child this lesson is for.
-                </p>
+                searchStudents.mutate(q);
+              }}
+            >
+              <div className="field">
+                <label htmlFor="schedule-student-query">Student name or email</label>
+                <input
+                  id="schedule-student-query"
+                  type="text"
+                  autoComplete="off"
+                  value={dialog.query}
+                  onChange={(e) =>
+                    setDialog((d) => ({
+                      ...d,
+                      query: e.target.value,
+                      error: '',
+                      matches: [],
+                      student: null,
+                      childName: '',
+                    }))
+                  }
+                />
+              </div>
+              {dialog.error && <p className="error-text">{dialog.error}</p>}
+              <button type="submit" className="btn btn-primary btn-block" disabled={dialogBusy}>
+                {searchStudents.isPending ? 'Searching…' : 'Find student'}
+              </button>
+              {dialog.matches?.length > 0 && (
+                <div style={{ marginTop: '0.75rem' }}>
+                  <p className="muted" style={{ fontSize: '13px', marginBottom: '0.5rem' }}>
+                    Select who this lesson is for:
+                  </p>
+                  {dialog.matches.map((s) => (
+                    <ModalOption
+                      key={searchMatchKey(s)}
+                      label={s.name}
+                      description={searchMatchDescription(s)}
+                      disabled={dialogBusy}
+                      onClick={() =>
+                        setDialog((d) =>
+                          s.isParent && !s.childrenNames?.length
+                            ? { ...d, error: `${s.name} is a parent with no children on their profile.` }
+                            : {
+                                ...d,
+                                student: { ...s, name: s.accountName },
+                                childName: defaultChildName(s),
+                                error: '',
+                              },
+                        )
+                      }
+                    />
+                  ))}
+                </div>
+              )}
+            </form>
+          ) : (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (dialog.student.isParent && !String(dialog.childName || '').trim()) {
+                  setDialog((d) => ({ ...d, error: 'Select which child this lesson is for.' }));
+                  return;
+                }
+                scheduleInvite.mutate({
+                  slotId: dialog.slot.id,
+                  lessonDate: dialog.slot.lessonDate,
+                  studentId: dialog.student.id,
+                  childName: dialog.student.isParent ? dialog.childName : null,
+                });
+              }}
+            >
+              <p style={{ margin: '0 0 0.9rem', fontSize: '14px' }}>
+                Schedule this lesson for <strong>{dialog.student.name}</strong> ({dialog.student.email})?
+              </p>
+              {dialog.student.isParent && (
                 <div className="field">
                   <label htmlFor="schedule-student-child">Child</label>
                   <select
@@ -1329,31 +1357,41 @@ export default function TeacherDashboard({ ownerTeacher = null }) {
                     }
                   >
                     <option value="">Select a child</option>
-                    {(dialog.student.childrenNames || []).map((name) => (
+                    {dialog.student.childrenNames.map((name) => (
                       <option key={name} value={name}>
                         {name}
                       </option>
                     ))}
                   </select>
                 </div>
-              </>
-            )}
-            {dialog.error && <p className="error-text">{dialog.error}</p>}
-            <button
-              type="submit"
-              className="btn btn-primary btn-block"
-              disabled={dialogBusy}
-            >
-              {lookupStudent.isPending
-                ? 'Looking up…'
-                : scheduleInvite.isPending
-                  ? 'Scheduling…'
-                  : dialog.student?.isParent
-                    ? 'Schedule lesson'
-                    : 'Continue'}
-            </button>
-          </form>
+              )}
+              {dialog.error && <p className="error-text">{dialog.error}</p>}
+              <div className="modal-actions-half" style={{ width: '100%', marginLeft: 0, marginTop: '0.75rem' }}>
+                <button type="submit" className="btn btn-primary" disabled={dialogBusy}>
+                  {scheduleInvite.isPending ? 'Scheduling…' : 'Schedule lesson'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={dialogBusy}
+                  onClick={() =>
+                    setDialog((d) => ({ ...d, student: null, childName: '', error: '' }))
+                  }
+                >
+                  Back
+                </button>
+              </div>
+            </form>
+          )}
         </Modal>
+      )}
+
+      {partnerTarget && (
+        <LessonPartnerDialog
+          teacherId={ownerTeacher.id}
+          lesson={partnerTarget}
+          onClose={() => setPartnerTarget(null)}
+        />
       )}
 
       {calendarTarget && (
@@ -1388,6 +1426,7 @@ function BookingsList({
   onManageRecurring,
   onAddToCalendar,
   onUndo,
+  onPartner = null,
   undoPending = false,
   requestMode = false,
   cancellationRequests = [],
@@ -1414,6 +1453,7 @@ function BookingsList({
               onAddToCalendar={onAddToCalendar}
               onManage={lessonManageHandler(item, onManageBooking, onManageRecurring)}
               onUndo={() => onUndo(item)}
+              onPartner={onPartner}
               undoPending={undoPending}
               requestMode={requestMode}
               requested={lessonRequested(cancellationRequests, item)}
@@ -1432,6 +1472,7 @@ function TodaySchedule({
   onManageRecurring,
   onAddToCalendar,
   onUndo,
+  onPartner = null,
   undoPending = false,
   requestMode = false,
   cancellationRequests = [],
@@ -1454,6 +1495,7 @@ function TodaySchedule({
           onAddToCalendar={onAddToCalendar}
           onManage={lessonManageHandler(item, onManageBooking, onManageRecurring)}
           onUndo={() => onUndo(item)}
+          onPartner={onPartner}
           undoPending={undoPending}
           past={!item.cancelled && !item.exception && isSlotPast(item.date, item.startTime)}
           upNext={item.key === nextKey}

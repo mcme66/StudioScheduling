@@ -1,6 +1,6 @@
 import { query } from '../db.js';
 import { isLessonFinished, isLessonPast, todayISO } from './week.js';
-import { listTaughtLessons, loadStudioStudentIdSet, recentStudentRange } from './taughtLessons.js';
+import { listTaughtLessons } from './taughtLessons.js';
 import { feeForLesson, loadFloorFeeRates } from './floorFees.js';
 
 function lessonKey(bookingId, recurringAssignmentId, lessonDate) {
@@ -36,7 +36,8 @@ async function loadCompletions({ studioId, from, to, teacherId, studentId }) {
     `SELECT lc.studio_id, lc.teacher_id, lc.slot_id, lc.booking_id, lc.recurring_assignment_id,
             lc.student_id, lc.payment_partner_id, lc.child_name, lc.lesson_date::text AS lesson_date,
             lc.start_time::text AS start_time, lc.duration_min, lc.price_cents, lc.floor_fee_cents,
-            lc.status, st.full_name AS student_name, pp.full_name AS partner_name
+            lc.status, st.full_name AS student_name,
+            COALESCE(pp.full_name, lc.payment_partner_name) AS partner_name
        FROM lesson_completions lc
        JOIN students st ON st.id = lc.student_id
        LEFT JOIN students pp ON pp.id = lc.payment_partner_id
@@ -62,11 +63,10 @@ export async function listCompletedLessons({ studioId, from, to, teacherId = nul
   const end = to < today ? to : today;
   if (from > end) return { lessons: [], awaitingCount: 0 };
 
-  const [scheduled, completions, trackingStart, studioStudentIds, rates] = await Promise.all([
+  const [scheduled, completions, trackingStart, rates] = await Promise.all([
     listTaughtLessons({ studioId, from, to: end, teacherId, studentId }),
     loadCompletions({ studioId, from, to: end, teacherId, studentId }),
     loadTrackingStart(studioId),
-    loadStudioStudentIdSet(studioId),
     loadFloorFeeRates(studioId),
   ]);
 
@@ -105,55 +105,11 @@ export async function listCompletedLessons({ studioId, from, to, teacherId = nul
     if (!isLessonFinished(lesson.lessonDate, lesson.startTime, lesson.durationMin)) continue;
     lessons.push({
       ...lesson,
-      floorFeeCents: feeForLesson(lesson, studioStudentIds, rates),
+      floorFeeCents: feeForLesson(lesson, rates),
       source: 'scheduled',
     });
   }
 
   lessons.sort(compareLessons);
   return { lessons, awaitingCount };
-}
-
-/** Each student's most recent counted lesson at the studio within the recent-student window. */
-export async function latestCompletedLessonByStudent(studioId) {
-  const { from } = recentStudentRange();
-  const { lessons } = await listCompletedLessons({ studioId, from, to: todayISO() });
-  const latest = new Map();
-  for (const lesson of lessons) latest.set(lesson.studentId, lesson);
-  return latest;
-}
-
-/** Up to 10 distinct students with a counted lesson at this studio, most recent lesson first. */
-export async function listRecentStudioStudents(studioId, limit = 10) {
-  const latest = await latestCompletedLessonByStudent(studioId);
-  const recent = [...latest.values()].sort((a, b) => compareLessons(b, a)).slice(0, limit);
-  if (!recent.length) return [];
-
-  const ids = recent.map((lesson) => lesson.studentId);
-  const { rows } = await query(
-    `SELECT st.id,
-            st.home_studio_id = $2 AS selected_by_student,
-            EXISTS (
-              SELECT 1 FROM studio_student_marks m
-               WHERE m.studio_id = $2 AND m.student_id = st.id
-            ) AS marked_by_owner
-       FROM students st
-      WHERE st.id = ANY($1::int[])`,
-    [ids, studioId],
-  );
-  const flags = new Map(rows.map((r) => [Number(r.id), r]));
-  return recent.map((lesson) => {
-    const flag = flags.get(lesson.studentId);
-    const selectedByStudent = flag?.selected_by_student === true;
-    const markedByOwner = flag?.marked_by_owner === true;
-    return {
-      studentId: lesson.studentId,
-      fullName: lesson.studentName,
-      childName: lesson.childName,
-      lessonDate: lesson.lessonDate,
-      markedByOwner,
-      selectedByStudent,
-      reducedFeeApplies: selectedByStudent || markedByOwner,
-    };
-  });
 }

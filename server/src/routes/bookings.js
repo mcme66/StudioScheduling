@@ -307,7 +307,8 @@ bookingsRouter.get(
       `SELECT b.id, b.lesson_date, b.status, b.cancelled_by, b.created_at, b.child_name,
               b.student_id, b.payment_partner_id,
               st.full_name AS booker_name, pp.full_name AS payment_partner_name,
-              s.weekday, s.start_time, s.duration_min, s.price_cents,
+              s.weekday, s.start_time, s.duration_min,
+              slot_price_on(s.id, b.lesson_date, s.price_cents) AS price_cents,
               t.id AS teacher_id, t.full_name AS teacher_name
          FROM bookings b
          JOIN slots s ON s.id = b.slot_id

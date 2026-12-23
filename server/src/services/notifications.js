@@ -638,6 +638,20 @@ export function notifyCoachSettled({ teacherId, direction, amountCents, lessonDa
   });
 }
 
+export function notifyStudentLateFeeWaived({ studentId, teacherId, lateFeeCents, lessonDate, startTime }) {
+  return safely(async () => {
+    const coach = (await teacherName(teacherId)) || 'your coach';
+    await notify({
+      role: 'student',
+      id: studentId,
+      kind: 'late_fee_waived',
+      title: 'Late fee removed',
+      body: `The studio removed the ${money(lateFeeCents)} late fee from your lesson with ${coach} on ${lessonWhen({ lessonDate, startTime })}.`,
+      link: PAYMENTS_LINK_STUDENT,
+    });
+  });
+}
+
 export function notifyStudentPaymentNotFound({
   studentId,
   teacherId,

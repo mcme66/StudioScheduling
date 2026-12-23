@@ -28,7 +28,7 @@ export const invitesRouter = Router();
 const createSchema = z.object({
   slotId: z.number().int().positive(),
   lessonDate: z.string().refine(isValidDateStr, 'lessonDate must be YYYY-MM-DD.'),
-  email: z.string().trim().email('Enter a valid email address.').max(254),
+  studentId: z.number().int().positive(),
   childName: z.string().max(120).optional().nullable(),
 });
 
@@ -89,10 +89,6 @@ function serializePendingInvite(row) {
   };
 }
 
-const lookupQuerySchema = z.object({
-  email: z.string().trim().email('Enter a valid email address.').max(254),
-});
-
 const searchQuerySchema = z.object({
   q: z.string().trim().min(1, 'Enter a name or email.').max(120),
 });
@@ -113,35 +109,21 @@ async function teacherEmail(teacherId) {
   return rows[0]?.email?.toLowerCase() || null;
 }
 
-// Teacher: see whether an email belongs to a student, and list children if it's a parent.
-invitesRouter.get(
-  '/lookup',
-  requireScheduleTeacher,
-  asyncHandler(async (req, res) => {
-    await assertCoachMayEdit(req);
-    const { email } = lookupQuerySchema.parse({ email: req.query.email });
-    const normalizedEmail = email.toLowerCase();
+const SEARCH_RESULT_LIMIT = 15;
 
-    const { rows: studentRows } = await query(
-      `SELECT id, email, full_name, is_parent, children_names
-         FROM students WHERE lower(email) = $1`,
-      [normalizedEmail],
-    );
-    const student = studentRows[0];
-    if (!student) {
-      throw new HttpError(404, 'No student with that email was found.');
-    }
+function searchRank(needle, name, email) {
+  const n = String(name || '').toLowerCase();
+  const e = String(email || '').toLowerCase();
+  if (e === needle) return 0;
+  if (n === needle) return 1;
+  if (e.startsWith(needle)) return 2;
+  if (n.startsWith(needle)) return 3;
+  return 4;
+}
 
-    const selfEmail = await teacherEmail(req.scheduleTeacherId);
-    if (selfEmail && selfEmail === student.email.toLowerCase()) {
-      throw new HttpError(400, 'You cannot schedule a lesson for yourself.');
-    }
-
-    res.json({ student: mapLookupStudent(student) });
-  }),
-);
-
-// Teacher: fuzzy find students by name or email (for recording past lessons, etc.).
+// Teacher: fuzzy find students by name or email (scheduling, recording past lessons,
+// lesson partners). Parents' children are listed as their own results; searching a
+// parent's email lists all of that parent's children.
 invitesRouter.get(
   '/search',
   requireScheduleTeacher,
@@ -154,36 +136,57 @@ invitesRouter.get(
 
     const { rows } = await query(
       `SELECT id, email, full_name, is_parent, children_names
-         FROM students
-        WHERE (lower(email) LIKE $1 ESCAPE '\\' OR lower(full_name) LIKE $1 ESCAPE '\\')
+         FROM students s
+        WHERE (
+                lower(email) LIKE $1 ESCAPE '\\'
+                OR lower(full_name) LIKE $1 ESCAPE '\\'
+                OR (is_parent AND EXISTS (
+                  SELECT 1 FROM unnest(s.children_names) AS c(name)
+                   WHERE lower(c.name) LIKE $1 ESCAPE '\\'
+                ))
+              )
           AND ($2::text IS NULL OR lower(email) <> $2)
-        ORDER BY
-          CASE
-            WHEN lower(email) = $3 THEN 0
-            WHEN lower(full_name) = $3 THEN 1
-            WHEN lower(email) LIKE $3 || '%' THEN 2
-            WHEN lower(full_name) LIKE $3 || '%' THEN 3
-            ELSE 4
-          END,
-          full_name
-        LIMIT 10`,
-      [like, selfEmail, needle],
+        LIMIT 50`,
+      [like, selfEmail],
     );
 
-    res.json({ students: rows.map(mapLookupStudent) });
+    const results = [];
+    for (const row of rows) {
+      const account = mapLookupStudent(row);
+      const accountMatches =
+        row.full_name.toLowerCase().includes(needle) || row.email.toLowerCase().includes(needle);
+      if (accountMatches) {
+        results.push({ ...account, childName: null, accountName: account.name, rank: searchRank(needle, row.full_name, row.email) });
+      }
+      for (const child of account.childrenNames) {
+        const childMatches = child.toLowerCase().includes(needle);
+        if (!childMatches && !row.email.toLowerCase().includes(needle)) continue;
+        results.push({
+          ...account,
+          name: child,
+          childName: child,
+          accountName: account.name,
+          rank: childMatches ? searchRank(needle, child, null) : searchRank(needle, null, row.email),
+        });
+      }
+    }
+    results.sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name));
+
+    res.json({
+      students: results.slice(0, SEARCH_RESULT_LIMIT).map(({ rank, ...r }) => r),
+    });
   }),
 );
 
-// Teacher: schedule an open slot for a student by email (pending until they accept).
+// Teacher: schedule an open slot for a student found via search (pending until they accept).
 invitesRouter.post(
   '/',
   requireScheduleTeacher,
   asyncHandler(async (req, res) => {
     await assertCoachMayEdit(req);
-    const { slotId, lessonDate, email, childName: requestedChildName } = createSchema.parse(
+    const { slotId, lessonDate, studentId, childName: requestedChildName } = createSchema.parse(
       req.body,
     );
-    const normalizedEmail = email.trim().toLowerCase();
 
     if (lessonDate < todayISO()) {
       throw new HttpError(400, 'That date is in the past.');
@@ -191,18 +194,16 @@ invitesRouter.post(
 
     const { rows: studentRows } = await query(
       `SELECT id, email, full_name, is_parent, children_names
-         FROM students WHERE lower(email) = $1`,
-      [normalizedEmail],
+         FROM students WHERE id = $1`,
+      [studentId],
     );
     const student = studentRows[0];
     if (!student) {
-      throw new HttpError(404, 'No student with that email was found.');
+      throw new HttpError(404, 'That student was not found.');
     }
 
-    const { rows: teacherRows } = await query('SELECT email FROM teachers WHERE id = $1', [
-      req.scheduleTeacherId,
-    ]);
-    if (teacherRows[0] && teacherRows[0].email.toLowerCase() === student.email.toLowerCase()) {
+    const selfEmail = await teacherEmail(req.scheduleTeacherId);
+    if (selfEmail && selfEmail === student.email.toLowerCase()) {
       throw new HttpError(400, 'You cannot schedule a lesson for yourself.');
     }
 

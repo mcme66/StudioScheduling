@@ -640,14 +640,16 @@ async function insertBooking(client, slotId, source) {
   try {
     await client.query(
       `INSERT INTO bookings (
-         slot_id, student_id, lesson_date, child_name, payment_partner_id, paid, partner_paid
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+         slot_id, student_id, lesson_date, child_name, payment_partner_id, payment_partner_name,
+         paid, partner_paid
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
       [
         slotId,
         source.studentId,
         source.lessonDate,
         source.childName,
         source.paymentPartnerId,
+        source.paymentPartnerId ? null : source.paymentPartnerName || null,
         source.paid === true,
         source.partnerPaid === true,
       ],
@@ -673,6 +675,7 @@ async function copyOneDate(client, request) {
       studentId: booking.student_id,
       childName: booking.child_name,
       paymentPartnerId: booking.payment_partner_id,
+      paymentPartnerName: booking.payment_partner_name,
       paid: booking.paid,
       partnerPaid: booking.partner_paid,
       lessonDate: fmtDate(booking.lesson_date),
@@ -691,10 +694,16 @@ async function copyOneDate(client, request) {
         WHERE recurring_assignment_id = $1 AND lesson_date = $2`,
       [ra.id, lessonDate],
     );
+    const partner = await one(
+      client,
+      'SELECT has_override, partner_student_id, partner_name FROM weekly_partner_on($1, $2)',
+      [ra.id, lessonDate],
+    );
     source = {
       studentId: ra.student_id,
       childName: ra.child_name,
-      paymentPartnerId: ra.payment_partner_id,
+      paymentPartnerId: partner?.has_override ? partner.partner_student_id : ra.payment_partner_id,
+      paymentPartnerName: partner?.has_override ? partner.partner_name : null,
       paid: pay?.paid === true,
       partnerPaid: pay?.partner_paid === true,
       lessonDate,
